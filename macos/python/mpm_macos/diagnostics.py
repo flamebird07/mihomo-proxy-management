@@ -515,7 +515,10 @@ def _group_rows(
                 endpoints = [spec.get("url_by_provider", {}).get(p) for p in uses]
                 endpoints = [url for url in endpoints if isinstance(url, str) and url]
                 endpoint = endpoints[0] if endpoints and len(set(endpoints)) == 1 else None
-            if api_provider_response and isinstance(selected, str) and uses:
+            explicit_member = isinstance(selected, str) and selected in spec.get("proxies", [])
+            if explicit_member:
+                selected_item = proxies.get(selected)
+            elif api_provider_response and isinstance(selected, str) and uses:
                 candidates = [provider_nodes[(provider, selected)] for provider in uses
                               if (provider, selected) in provider_nodes]
                 selected_item = candidates[0] if len(candidates) == 1 else None

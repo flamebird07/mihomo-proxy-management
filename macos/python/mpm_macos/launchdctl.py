@@ -99,12 +99,24 @@ def parse_print(text: str, *, label: str = LABEL, domain: str = DOMAIN, returnco
         raise FailClosed("launchctl print failed (reason=query)")
     if not payload.strip():
         raise FailClosed("launchctl print failed (reason=query)")
-    header_re = re.compile(r"^\s*(?P<value>(?:system|user/\d+|gui/\d+)/[^\s]+)\s*=\s*\{\s*$", re.MULTILINE)
-    header = header_re.search(payload)
+    lines = payload.splitlines()
+    first = next((line for line in lines if line.strip()), "")
+    header_re = re.compile(r"\s*(?P<value>(?:system|user/\d+|gui/\d+)/[^\s]+)\s*=\s*\{\s*")
+    header = header_re.fullmatch(first)
     if not header or header.group("value") != f"{domain}/{label}":
         raise FailClosed("launchctl print failed (reason=query)")
-    next_header = header_re.search(payload, header.end())
-    block = payload[header.end():next_header.start() if next_header else len(payload)]
+    start = payload.index(first) + len(first)
+    depth = 1
+    end = start
+    while end < len(payload) and depth:
+        if payload[end] == "{":
+            depth += 1
+        elif payload[end] == "}":
+            depth -= 1
+        end += 1
+    if depth:
+        raise FailClosed("launchctl print failed (reason=query)")
+    block = payload[start:end - 1]
     state_match = _STATE.search(block)
     pid_match = _PID.search(block)
     exit_match = _LAST_EXIT.search(block)
@@ -112,7 +124,7 @@ def parse_print(text: str, *, label: str = LABEL, domain: str = DOMAIN, returnco
     if not state_match and "path = " not in block:
         raise FailClosed("launchctl print failed (reason=query)")
     state_text = state_match.group("value") if state_match else ""
-    loaded = bool(state_match or "path = " in payload)
+    loaded = bool(state_match or "path = " in block)
     if not loaded:
         raise FailClosed("launchctl print failed (reason=query)")
     return LaunchdState(

@@ -704,6 +704,7 @@ EXACT_DOMAINS = frozenset(
         "api.origin.cursor.com",
         "api5.cursor.sh",
         "agentn.global.api5.cursor.sh",
+        "api.chatgpt.com",
     }
 )
 
@@ -713,9 +714,9 @@ def _rule_parts(rule: str) -> list[str]:
 
 
 def _rule_target(parts: list[str]) -> str:
-    if parts and parts[0].upper() == "MATCH":
-        return parts[1].upper() if len(parts) > 1 else ""
-    return parts[2].upper() if len(parts) > 2 else ""
+    if parts and parts[0].strip().upper() == "MATCH":
+        return parts[1].strip() if len(parts) > 1 else ""
+    return parts[2].strip() if len(parts) > 2 else ""
 
 
 def _cursor_suffix_domains() -> tuple[str, ...]:
@@ -766,7 +767,7 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
         require(target in targets, f"rules[{index}] targets an unknown proxy '{target}'")
         if head == "MATCH":
             require(target == "PROXY", "the final MATCH rule must target PROXY")
-        value = parts[1].lower() if len(parts) > 1 else ""
+        value = parts[1].strip().lower() if len(parts) > 1 else ""
         if (head, value) in protected_exact:
             require(parts[2] == protected_exact[(head, value)],
                     f"rules[{index}] protected {head},{value} target changed")
@@ -800,6 +801,8 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
                 value in EXACT_DOMAINS,
                 f"rules[{index}] exact DOMAIN is outside the measured allowlist ({value})",
             )
+            if value == "api.chatgpt.com":
+                require(target == "GPT", f"rules[{index}] api.chatgpt.com must route GPT")
         elif head == "DOMAIN-SUFFIX":
             for protected_domain, protected_target in _PROTECTED_SUFFIX_TARGETS.items():
                 overlaps = (value == protected_domain or value.endswith("." + protected_domain)
@@ -961,12 +964,18 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
             f"first match for {host} must be {expected}",
         )
     for category, protected in (("google", "DOMAIN-SUFFIX,chatgpt.com,GPT"),):
+        protected_parts = _rule_parts(protected)
+        protected_positions = [i for i, rule in enumerate(rules)
+                              if len(_rule_parts(rule)) >= 3
+                              and _rule_parts(rule)[0].strip().upper() == protected_parts[0]
+                              and _rule_parts(rule)[1].strip().lower() == protected_parts[1]
+                              and _rule_parts(rule)[2].strip() == protected_parts[2]]
         positions = [i for i, rule in enumerate(rules)
                      if len(_rule_parts(rule)) >= 3
                      and _rule_parts(rule)[0].upper() == "GEOSITE"
                      and _rule_parts(rule)[1].lower() == category]
         if positions:
-            require(protected in rules and rules.index(protected) < min(positions),
+            require(bool(protected_positions) and min(protected_positions) < min(positions),
                     f"{protected} must precede shadowing GEOSITE,{category} rules")
     for category, target in (("openai", "GPT"), ("tiktok", "VIETNAM"), ("google", "PROXY")):
         positions = [i for i, rule in enumerate(rules)
@@ -1376,9 +1385,17 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         "exact api5 DOMAIN rules must precede the CURSOR suffix/broad rules",
     )
 
+    gpt_positions = []
     for rule in GPT_RULES:
-        require(rule in rules, f"missing rule {rule}")
-    gpt_rule_index = min(rules.index(rule) for rule in GPT_RULES)
+        expected = _rule_parts(rule)
+        positions = [i for i, current in enumerate(rules)
+                     if len(_rule_parts(current)) >= 3
+                     and _rule_parts(current)[0].strip().upper() == expected[0].upper()
+                     and _rule_parts(current)[1].strip().lower() == expected[1].lower()
+                     and _rule_parts(current)[2].strip() == expected[2].strip()]
+        require(bool(positions), f"missing rule {rule}")
+        gpt_positions.extend(positions)
+    gpt_rule_index = min(gpt_positions)
     early = [
         index
         for index, rule in enumerate(rules)

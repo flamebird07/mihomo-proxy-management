@@ -884,6 +884,30 @@ def test_audit_accepts_normalized_geosite_anchor_and_same_target_precedence():
     config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
 
 
+@pytest.mark.parametrize("rule", ["MATCH,proxy", "DOMAIN-SUFFIX,openai.com,gpt"])
+def test_audit_rejects_kernel_case_sensitive_target_bypasses(rule):
+    document = yaml.safe_load(_render("tun"))
+    if rule.startswith("MATCH,"):
+        document["rules"][-1] = rule
+    else:
+        document["rules"].append(rule)
+    with pytest.raises(config.RenderError):
+        config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
+
+
+@pytest.mark.parametrize("rule", [
+    "DOMAIN,api.chatgpt.com,GPT",
+    "DOMAIN-SUFFIX, ChatGPT.com , GPT",
+])
+def test_audit_accepts_protected_chatgpt_exact_and_normalized_anchor(rule):
+    document = yaml.safe_load(_render("tun"))
+    if rule.startswith("DOMAIN,"):
+        document["rules"].insert(1, rule)
+    else:
+        document["rules"][document["rules"].index("DOMAIN-SUFFIX,chatgpt.com,GPT")] = rule
+    config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
+
+
 def test_audit_rejects_removed_tiktok_anchor():
     document = yaml.safe_load(_render("tun"))
     document["rules"].remove("GEOSITE,tiktok,VIETNAM")

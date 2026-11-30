@@ -12,7 +12,7 @@ import yaml
 from mpm_common.controller_health import ControllerError
 from mpm_common.errors import FailClosed, NotReady
 from mpm_common.executor import Result
-from mpm_macos import config, lifecycle
+from mpm_macos import config, launchdctl, lifecycle
 from mpm_macos.network_proxy import snapshot_exists
 
 from macos_test_support import (
@@ -710,6 +710,10 @@ def test_uninstall_purge_wrong_exit_code_is_degraded_and_retains_state(tmp_path)
 ])
 def test_uninstall_print_missing_response_boundaries(tmp_path, code, response, expected):
     ctx, harness, _network = _installed(tmp_path)
+    before = {
+        str(path.relative_to(ctx.layout.root)): path.read_bytes()
+        for path in Path(ctx.layout.root).rglob("*") if path.is_file()
+    }
 
     def respond(argv):
         if argv[-1].endswith("com.mihomo-proxy-management.core"):
@@ -721,8 +725,27 @@ def test_uninstall_print_missing_response_boundaries(tmp_path, code, response, e
     assert report.status == expected
     if expected == "OK":
         assert not os.path.exists(ctx.layout.support)
+        assert not os.path.exists(ctx.layout.run_dir)
     else:
-        assert os.path.exists(ctx.layout.config)
+        after = {
+            str(path.relative_to(ctx.layout.root)): path.read_bytes()
+            for path in Path(ctx.layout.root).rglob("*") if path.is_file()
+        }
+        assert after == before
+
+
+def test_launchd_parse_print_does_not_take_fields_from_following_block():
+    text = "system/demo = {\n}\n state = running\n pid = 42\n"
+    with pytest.raises(FailClosed):
+        launchdctl.parse_print(text, label="com.mihomo-proxy-management.core", domain="system")
+
+
+def test_launchd_parse_print_does_not_skip_a_malformed_first_service_header():
+    label = "com.mihomo-proxy-management.core"
+    valid = f"system/{label} = {{\n state = running\n}}\n"
+    text = f"gui/not-a-domain/{label} = {{\n}}\n" + valid
+    with pytest.raises(FailClosed):
+        launchdctl.parse_print(text, label=label, domain="system")
 
 
 def test_uninstall_removes_the_diagnostics_snapshot(tmp_path):

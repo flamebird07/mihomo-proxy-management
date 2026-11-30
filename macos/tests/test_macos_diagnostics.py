@@ -518,6 +518,44 @@ def test_collect_snapshot_prefers_actual_provider_when_names_collide(tmp_path):
     assert row["alive"] is False
 
 
+def test_collect_snapshot_prefers_declared_explicit_member_over_same_named_provider(tmp_path, monkeypatch):
+    endpoint = config_mod.AUTO_FOREIGN_URL
+
+    class ExplicitCollisionController(_NowController):
+        def proxies(self, **kwargs):
+            payload = super().proxies(**kwargs)
+            payload["proxies"]["AUTO-FOREIGN"] = {
+                "all": ["node-0"], "now": "node-0", "testUrl": endpoint, "alive": True,
+            }
+            payload["proxies"]["node-0"] = {
+                "alive": True, "extra": {endpoint: {"history": [
+                    {"time": _iso(STAMP - 1), "delay": 7}]}}
+            }
+            return payload
+
+        def providers(self, **kwargs):
+            payload = super().providers(**kwargs)
+            rows = payload["providers"]["subscription"]["proxies"]
+            rows[0] = {"name": "node-0", "alive": False,
+                       "extra": {endpoint: {"history": [
+                           {"time": _iso(STAMP - 1), "delay": 0}]}}}
+            return payload
+
+    original = config_mod.group_specs
+
+    def specs_with_explicit_member(text):
+        specs = original(text)
+        for spec in specs:
+            if spec.get("name") == "AUTO-FOREIGN":
+                spec["proxies"] = [*spec.get("proxies", []), "node-0"]
+        return specs
+
+    monkeypatch.setattr(config_mod, "group_specs", specs_with_explicit_member)
+    ctx = _setup(tmp_path, controller=ExplicitCollisionController(probe_time=STAMP - 1))
+    row = _group(_collect(ctx), "AUTO-FOREIGN")
+    assert row["alive"] is True
+
+
 def test_probe_latest_timestamp_keeps_nanosecond_order():
     endpoint = "https://probe.example/"
     history = [
