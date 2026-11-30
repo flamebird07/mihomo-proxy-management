@@ -391,6 +391,7 @@ def test_cursor_groups_use_hidden_region_leaves_and_provider_owned_probes():
             regional = groups[leaf]
             assert regional["type"] == "url-test"
             assert regional["hidden"] is True
+            assert regional["url"] == config.GPT_URL
             assert regional["proxies"] == ["REJECT"]
             assert regional["empty-fallback"] == "REJECT"
             assert regional["use"] == [provider_name]
@@ -448,10 +449,9 @@ def test_cursor_region_priority_and_unknown_history_fail_closed():
     assert parent["proxies"] == ["REJECT", "CURSOR-US", "CURSOR-JP", "CURSOR-OTHER"]
     assert all(groups[name]["type"] == "url-test" for name in parent["proxies"][1:])
     assert all(groups[name]["proxies"] == ["REJECT"] for name in parent["proxies"][1:])
-    measured = {"CURSOR-US": 240, "CURSOR-JP": 80, "CURSOR-OTHER": 15}
-    assert next((name for name in parent["proxies"][1:] if name in measured), "REJECT") == "CURSOR-US"
-    measured.clear()
-    assert next((name for name in parent["proxies"][1:] if name in measured), "REJECT") == "REJECT"
+    for leaf in parent["proxies"][1:]:
+        assert groups[leaf]["url"] == config.GPT_URL
+        assert groups[leaf]["expected-status"] == 200
 
 
 def test_cursor_audit_rejects_drift():
@@ -694,6 +694,18 @@ def test_audit_requires_leading_reject_for_cursor_groups():
     broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
     with pytest.raises(config.RenderError):
         config.audit(broken, mode="tun")
+
+
+@pytest.mark.parametrize("rule", [
+    "GEOSITE,google,DIRECT",
+    "DOMAIN-SUFFIX,chatgpt.com,DIRECT",
+    "DOMAIN-SUFFIX,tiktok.com,DIRECT",
+])
+def test_audit_rejects_shadowing_protected_routes(rule):
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].insert(1, rule)
+    with pytest.raises(config.RenderError):
+        config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
 
 
 def test_audit_rejects_include_all_proxies():

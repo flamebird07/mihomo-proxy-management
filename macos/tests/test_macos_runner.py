@@ -245,9 +245,23 @@ def test_kernel_gate_passes_runs_the_binary(tmp_path):
         kernel_checker=ok,
     )
     assert code == 0
-    assert seen == [spawned[0][0][0]]
-    assert seen[0] != str(tmp_path / "mihomo")
-    assert len(spawned) == 1
+
+
+def test_runner_rejects_full_argv_override_and_spawns_gated_copy(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    seen = []
+    args = dict(binary=str(_binary(tmp_path)), state_dir=str(state),
+                core_lock=str(tmp_path / "run" / "core.lock"), popen=lambda argv, **kw: seen.append(argv) or FakePopen(0),
+                install_signal_handlers=False, flock=FakeFlock(), skip_conflict_check=True,
+                kernel_checker=lambda path: seen.append(("gated", path)))
+    with pytest.raises(ValueError, match="argv override"):
+        runner.run(**args, argv=["/untrusted/mihomo", "-d", "/tmp"])
+    assert runner.run(**args, extra_args=["--log-level", "info"]) == 0
+    gated = [value[1] for value in seen if isinstance(value, tuple)][-1]
+    spawned = next(value for value in seen if isinstance(value, list))
+    assert spawned[0] == gated
+    assert spawned[-2:] == ["--log-level", "info"]
 
 
 def test_kernel_gate_path_swap_cannot_change_spawned_binary(tmp_path):

@@ -2040,6 +2040,8 @@ def _failure_reason(exc: BaseException) -> str:
     """
     if not isinstance(exc, MpmError):
         return "reason=internal"
+    if isinstance(exc, FailClosed):
+        return "reason=fail_closed"
     return HOST.text(exc.message)[:200]
 
 
@@ -2370,7 +2372,7 @@ def start(
         if name not in before.interfaces and name.startswith("utun")
     ]
     if not quiet:
-        report.add(f"active in TUN mode, controller ready (mihomo {version})")
+        report.add(f"active in TUN mode, controller ready (mihomo {report.data.get('version') or 'unknown'})")
         report.add("LaunchDaemon disabled: the next boot starts with Nextin, not mihomo")
     return report
 

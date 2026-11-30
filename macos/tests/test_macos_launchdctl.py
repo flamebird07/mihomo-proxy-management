@@ -62,8 +62,8 @@ def test_parse_not_found():
 
 
 def test_parse_nonzero_exit_is_not_loaded():
-    state = launchdctl.parse_print(RUNNING, returncode=1)
-    assert state.loaded is False
+    with pytest.raises(Exception, match="launchctl print failed"):
+        launchdctl.parse_print(RUNNING, returncode=1)
 
 
 def _launchd(executor, *, attempts=3):

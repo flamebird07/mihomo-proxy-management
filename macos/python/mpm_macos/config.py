@@ -561,6 +561,12 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
                 "proxies": [FAIL_CLOSED_MEMBER],
                 "empty-fallback": "REJECT",
                 "hidden": True,
+                "url": GPT_URL,
+                "expected-status": 200,
+                "interval": 300,
+                "timeout": 8000,
+                "lazy": False,
+                "max-failed-times": 3,
             }
             if region == "OTHER":
                 payload["exclude-filter"] = CURSOR_OTHER_EXCLUDE
@@ -765,6 +771,8 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
                     target == "DIRECT",
                     f"rules[{index}] GEOSITE,{value} must route DIRECT",
                 )
+            if value == "google":
+                require(target != "DIRECT", f"rules[{index}] GEOSITE,google may not route DIRECT")
             if value == "cn":
                 geosite_cn += 1
         elif head == "GEOIP":
@@ -780,6 +788,12 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
                 f"rules[{index}] exact DOMAIN is outside the measured allowlist ({value})",
             )
         elif head == "DOMAIN-SUFFIX":
+            if value == "chatgpt.com":
+                require(target == "GPT", f"rules[{index}] {value} must route GPT")
+            if value == "tiktok.com":
+                require(target == "VIETNAM", f"rules[{index}] {value} must route VIETNAM")
+            if value in {"superboss.cc", "jinritemai.com"}:
+                require(target == "DIRECT", f"rules[{index}] {value} must route DIRECT")
             if any(value == domain or value.endswith("." + domain) or domain.endswith("." + value)
                    for domain in _cursor_suffix_domains()):
                 require(target == "CURSOR", f"rules[{index}] overlapping Cursor suffix must target CURSOR")
@@ -1114,6 +1128,9 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
             require(isinstance(leaf_group, dict), f"missing hidden regional leaf {leaf}")
             require(leaf_group.get("type") == "url-test", f"{leaf} must be url-test")
             require(leaf_group.get("hidden") is True, f"{leaf} must be hidden")
+            require(leaf_group.get("url") == GPT_URL, f"{leaf} probe URL drifted")
+            require(leaf_group.get("expected-status") == 200, f"{leaf} probe status drifted")
+            require(leaf_group.get("interval") == 300, f"{leaf} probe interval drifted")
             require(leaf_group.get("use") == [provider_name], f"{leaf} must use only {provider_name}")
             require(leaf_group.get("proxies") == [FAIL_CLOSED_MEMBER], f"{leaf} must lead with REJECT")
             require(leaf_group.get("empty-fallback") == "REJECT", f"{leaf} must reject an empty pool")
@@ -1361,6 +1378,12 @@ def group_specs(text: str) -> list[dict[str, Any]]:
         for name, payload in (document.get("proxy-providers") or {}).items()
         if isinstance(payload, dict) and isinstance(payload.get("filter"), str)
     }
+    provider_urls = {}
+    for name, payload in (document.get("proxy-providers") or {}).items():
+        if isinstance(payload, dict):
+            health = payload.get("health-check")
+            if isinstance(health, dict) and isinstance(health.get("url"), str):
+                provider_urls[name] = health["url"]
     declared_providers = document.get("proxy-providers") or {}
     specs: list[dict[str, Any]] = []
     for group in document.get("proxy-groups") or []:
@@ -1377,7 +1400,7 @@ def group_specs(text: str) -> list[dict[str, Any]]:
             {
                 "name": group["name"],
                 "type": str(group.get("type", "")),
-                "url": group.get("url") if isinstance(group.get("url"), str) else None,
+                "url": group.get("url") if isinstance(group.get("url"), str) else (provider_urls.get(uses[0]) if len(uses) == 1 else None),
                 "filter": effective_filter,
                 "proxies": [str(item) for item in group.get("proxies") or []],
                 "uses_provider": any(item in declared_providers for item in uses),

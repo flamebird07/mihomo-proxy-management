@@ -51,10 +51,16 @@ class _NowController(FakeController):
         payload = super().proxies()
         payload["proxies"]["AUTO-FOREIGN"]["now"] = self.selected
         payload["proxies"]["GPT"]["now"] = self.selected
+        payload["proxies"]["GPT"]["now"] = "GPT-US"
+        payload["proxies"]["GPT-US"] = payload["proxies"]["node-0"]
         payload["proxies"][self.selected] = payload["proxies"]["node-0"]
         selected = payload["proxies"][self.selected]
         selected.setdefault("extra", {})["https://chatgpt.com/cdn-cgi/trace"] = {
             "history": [{**entry, "url": "https://chatgpt.com/cdn-cgi/trace"}
+                        for entry in selected.get("history", [])]
+        }
+        selected["extra"]["https://www.gstatic.com/generate_204"] = {
+            "history": [{**entry, "url": "https://www.gstatic.com/generate_204"}
                         for entry in selected.get("history", [])]
         }
         return payload
@@ -379,23 +385,22 @@ def test_group_probe_evidence_is_bound_to_selected_member_and_endpoint():
              "filter": None, "proxies": ["REJECT"], "url": endpoint}]
     base = {"AUTO-FOREIGN": {"now": "node-a", "alive": True,
                               "history": [{"time": _iso(990), "delay": 1, "url": endpoint}]},
-            "node-a": {"alive": True, "history": [{"time": _iso(990), "delay": 2, "url": endpoint}]}}
+            "node-a": {"alive": True, "extra": {endpoint: {"history": [{"time": _iso(990), "delay": 2}]}}}}
     assert diagnostics._group_rows(spec, ["node-a"], base, now=1000.0)[0]["probed_age"] == 10.0
 
     # Other endpoint's success cannot replace the configured endpoint.
-    other_endpoint = {**base, "node-a": {"history": [
-        {"time": _iso(999), "delay": 2, "url": "https://other.example/"}]}}
+    other_endpoint = {**base, "node-a": {"extra": {"https://other.example/": {"history": [
+        {"time": _iso(999), "delay": 2}]}}}}
     assert diagnostics._group_rows(spec, ["node-a"], other_endpoint, now=1000.0)[0]["alive"] is None
 
     # The latest result at the right endpoint wins; older success cannot mask failure.
-    latest_failure = {**base, "node-a": {"history": [
-        {"time": _iso(990), "delay": 2, "url": endpoint},
-        {"time": _iso(999), "delay": 0, "url": endpoint}]}}
+    latest_failure = {**base, "node-a": {"extra": {endpoint: {"history": [
+        {"time": _iso(990), "delay": 2}, {"time": _iso(999), "delay": 0}]}}}}
     assert diagnostics._group_rows(spec, ["node-a"], latest_failure, now=1000.0)[0]["alive"] is None
 
     # Subsecond future evidence must not be rounded down to the current second.
-    future = {**base, "node-a": {"history": [
-        {"time": "1970-01-01T00:16:40.500Z", "delay": 2, "url": endpoint}]}}
+    future = {**base, "node-a": {"extra": {endpoint: {"history": [
+        {"time": "1970-01-01T00:16:40.500Z", "delay": 2}]}}}}
     assert diagnostics._group_rows(spec, ["node-a"], future, now=1000.0)[0]["alive"] is None
 
 

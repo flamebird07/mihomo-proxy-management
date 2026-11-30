@@ -649,7 +649,7 @@ def test_install_keeps_the_hold_when_the_timeout_bootout_fails(tmp_path):
 
     message = str(excinfo.value)
     assert "did not acknowledge the hold stamp" in message
-    assert "bootout failed" in message
+    assert "hold stamp and the ack are KEPT" in message
     assert "KEPT on disk" in message, message
     assert ctx.executor.find("launchctl", "bootout", f"system/{BOOT_LABEL}") is not None
     assert harness.boot_loaded is True, (

@@ -300,7 +300,7 @@ def collect_snapshot(ctx: Any, *, now: float | None = None) -> dict[str, Any]:
             endpoint_states = {}
             reasons.append(REASON_CONTROLLER_UNREACHABLE)
 
-    groups = _group_rows(specs, names, proxies, now=int(now if now is not None else time.time()))
+    groups = _group_rows(specs, names, proxies, now=now if now is not None else time.time())
 
     from .lifecycle import REQUIRED_HEALTHY_GROUPS
 
@@ -392,7 +392,7 @@ def _probe_stamp(value: Any, *, now: float, endpoint: str | None = None) -> floa
     for entry in value:
         if not isinstance(entry, dict):
             continue
-        if endpoint is not None and entry.get("url") != endpoint:
+        if endpoint is not None and entry.get("url") not in (None, endpoint):
             continue
         raw = entry.get("time")
         if not isinstance(raw, str):
@@ -413,12 +413,16 @@ def _probe_stamp(value: Any, *, now: float, endpoint: str | None = None) -> floa
 
 def _row_probe_stamp(item: dict[str, Any], *, now: float, endpoint: str | None = None) -> float | None:
     """Newest successful, non-future probe published on an entry (all urls)."""
-    stamps = [_probe_stamp(item.get("history"), now=now, endpoint=endpoint)]
+    stamps = [
+        _probe_stamp(item.get("history"), now=now, endpoint=endpoint)
+        if endpoint is None else None
+    ]
     extra = item.get("extra")
     if isinstance(extra, dict):
-        for option in extra.values():
+        for url, option in extra.items():
             if isinstance(option, dict):
-                stamps.append(_probe_stamp(option.get("history"), now=now, endpoint=endpoint))
+                if endpoint is None or url == endpoint:
+                    stamps.append(_probe_stamp(option.get("history"), now=now))
     found = [stamp for stamp in stamps if stamp is not None]
     return max(found) if found else None
 
@@ -476,7 +480,7 @@ def _group_rows(
             selected_item = proxies.get(selected) if isinstance(selected, str) else None
             stamp = (
                 _group_evidence(selected_item, now=now, endpoint=spec.get("url"))
-                if isinstance(selected_item, dict) else None
+                if isinstance(selected_item, dict) and selected in members else None
             )
             if stamp is not None and stamp <= now:
                 # A future stamp is not current evidence; ``_probe_stamp``
@@ -790,7 +794,7 @@ def _cross_fields(document: dict[str, Any]) -> None:
     for provider_name, row in rows_by_name.items():
         state_for_provider = endpoint_providers[provider_name]
         if state_for_provider == "ok" and row["alive"] <= 0:
-            raise FailClosed("diagnostics snapshot reports an ok endpoint with no alive node")
+            raise FailClosed("diagnostics snapshot reports an all-dead provider (ok endpoint with no alive node)")
         if state_for_provider != "ok" and row["alive"] > 0:
             raise FailClosed("diagnostics snapshot hides an alive provider behind an empty endpoint")
 

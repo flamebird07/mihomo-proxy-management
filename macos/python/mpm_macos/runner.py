@@ -129,6 +129,7 @@ def run(
     config: str | None = None,
     caffeinate: bool = False,
     argv: Sequence[str] | None = None,
+    extra_args: Sequence[str] = (),
     popen: Callable[..., object] | None = None,
     flock=None,
     install_signal_handlers: bool = True,
@@ -196,9 +197,10 @@ def run(
             )
             return EXIT_CONFIG
 
-        command = list(argv) if argv is not None else build_argv(
-            binary, state_dir, config=config, caffeinate=caffeinate
-        )
+        if argv is not None:
+            raise ValueError("runner argv override is prohibited; use extra_args")
+        command = build_argv(binary, state_dir, config=config, caffeinate=caffeinate)
+        command.extend(str(arg) for arg in extra_args)
         spawn = popen or subprocess.Popen
         child = spawn(
             command,

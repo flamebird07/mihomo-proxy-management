@@ -89,8 +89,10 @@ def parse_print(text: str, *, label: str = LABEL, returncode: int = 0) -> Launch
     job is not loaded; it is never confused with "loaded but stopped".
     """
     payload = text or ""
-    if returncode != 0 or _NOT_FOUND.search(payload):
+    if _NOT_FOUND.search(payload):
         return LaunchdState(label=label, loaded=False, running=False)
+    if returncode != 0:
+        raise FailClosed("launchctl print failed (reason=query)")
     state_match = _STATE.search(payload)
     pid_match = _PID.search(payload)
     exit_match = _LAST_EXIT.search(payload)

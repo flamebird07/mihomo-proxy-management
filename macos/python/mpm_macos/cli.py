@@ -17,6 +17,7 @@ from mpm_common.errors import ExitCode, FailClosed, MpmError
 from mpm_common.sanitize import sanitize
 
 from . import __version__, boot as boot_mod, context as context_mod, lifecycle
+from . import diagnostics as diagnostics_mod
 from . import probe as probe_mod
 from . import switch as switch_mod
 
@@ -355,7 +356,7 @@ def _project_data(raw_data) -> dict:
                 continue
             item = {}
             name = row.get("name")
-            if isinstance(name, str) and re.fullmatch(r"[A-Z][A-Z0-9-]{0,63}", name):
+            if isinstance(name, str) and name in diagnostics_mod.SNAPSHOT_GROUPS:
                 item["name"] = name
             gtype = row.get("type")
             if isinstance(gtype, str) and gtype in {"Selector", "URLTest", "Fallback", "LoadBalance"}:
