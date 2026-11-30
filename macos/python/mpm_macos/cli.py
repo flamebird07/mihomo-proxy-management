@@ -176,8 +176,28 @@ def dispatch(ctx: lifecycle.Context, args: argparse.Namespace) -> lifecycle.Repo
     return _dispatch(ctx, args)
 
 
+def _is_privileged(ctx: lifecycle.Context) -> bool:
+    """Whether this process may operate on root-only state.
+
+    Only ``status`` / ``health`` / ``groups`` branch on this; the mutating
+    commands keep their own fail-closed preflight.
+    """
+    try:
+        return int(ctx.geteuid()) == 0
+    except Exception:  # pragma: no cover - a broken hook is not root
+        return False
+
+
 def _dispatch(ctx: lifecycle.Context, args: argparse.Namespace) -> lifecycle.Report:
     command = args.command
+    # Ordinary users get the root-published snapshot: no secret read, no
+    # controller call, no liveness probe, no privilege escalation.
+    if command in ("status", "health", "groups") and not _is_privileged(ctx):
+        return {
+            "status": lifecycle.status_from_snapshot,
+            "health": lifecycle.health_from_snapshot,
+            "groups": lifecycle.groups_from_snapshot,
+        }[command](ctx)
     if command == "preflight":
         return lifecycle.run_preflight(ctx)
     if command == "install":

@@ -1,0 +1,640 @@
+"""Read-only diagnostics snapshot: collected by root, consumed without root.
+
+The root ``com.mihomo-proxy-management.snapshot`` LaunchDaemon calls read-only
+loopback controller endpoints (``/version``, ``/proxies``, ``/providers``) and
+writes a small JSON document under a ``root:wheel 0755`` directory.  Ordinary
+users then run ``status`` / ``health`` / ``groups`` without ``sudo``: those
+commands read this snapshot only and never open the 0600 secret file, never
+call the controller and never trigger a liveness probe.
+
+The document is a strict whitelist.  It contains policy group names, an
+anonymous ``member-N`` identifier for the current selection, alive counts,
+per-endpoint health codes, a rule *summary* (counts by type, no payload) and
+a collection timestamp plus reason codes.  It never contains raw controller
+responses, node names, rule payloads, subscription URLs, controller secrets or
+exception text - the writer derives every field instead of copying anything.
+
+Reading is fail closed: :func:`read_snapshot` accepts only a regular,
+non-symlinked file owned by ``uid 0`` with mode ``0644``, no larger than
+:data:`SNAPSHOT_MAX_BYTES`, of the current schema version and not older than
+the freshness budget.  Ownership is an explicit parameter only so host-free
+tests can use their own uid; the default is 0 and production never overrides
+it.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import re
+import stat
+import time
+from typing import Any
+
+from mpm_common import policy
+from mpm_common.atomicio import ensure_dir, read_text_strict, write_atomic
+from mpm_common.controller_health import ControllerError
+from mpm_common.errors import FailClosed
+
+from . import config as config_mod
+from .paths import Layout
+
+SNAPSHOT_SCHEMA = "mpm.diagnostics"
+SNAPSHOT_VERSION = 1
+SNAPSHOT_UID = 0
+SNAPSHOT_MODE = 0o644
+SNAPSHOT_MAX_BYTES = 256 * 1024
+#: Reject a timestamp this far in the future (clock skew between the root job
+#: and the reader is normal; a far-future stamp is tampering).
+SNAPSHOT_FUTURE_SKEW = 60
+
+#: Policy group names the snapshot may describe.  A name outside this tuple is
+#: rejected by both the writer and the reader, so a tampered/unknown group can
+#: never reach a diagnostic output.
+SNAPSHOT_GROUPS: tuple[str, ...] = (
+    "PROXY",
+    "AUTO-FOREIGN",
+    "US-FAST",
+    "CURSOR",
+    "CURSOR-AGENTN",
+    "CURSOR-API5",
+    "CODEBUDDY",
+    "CODEBUDDY-HK",
+    "CODEBUDDY-TW",
+    "CODEBUDDY-SG",
+    "CODEBUDDY-JP",
+    "GPT",
+    "GPT-US",
+    "GPT-SG",
+    "GPT-JP",
+    "GROKBOT",
+    "GROKBOT-US",
+    "GROKBOT-SG",
+    "GROKBOT-JP",
+    "GROKBOT-DESKTOP",
+    "GROKBOT-ORIGIN",
+    "GROKBOT-API",
+    "VIETNAM",
+    "GLOBAL",
+)
+
+PROVIDER_NAMES: tuple[str, ...] = ("node-valid", "subscription", "source1-local")
+
+GROUP_TYPES = frozenset(
+    {"fallback", "select", "url-test", "load-balance", "relay", "direct", "reject", "compatible"}
+)
+
+REASON_OK = "ok"
+REASON_STATE_UNREADABLE = "state_unreadable"
+REASON_CONFIG_UNREADABLE = "config_unreadable"
+REASON_PROVIDER_UNREADABLE = "provider_unreadable"
+REASON_PROVIDER_EMPTY = "provider_empty"
+REASON_SECRET_UNREADABLE = "secret_unreadable"
+REASON_CONTROLLER_UNREACHABLE = "controller_unreachable"
+REASON_REQUIRED_GROUP_DOWN = "required_group_down"
+REASON_INTERNAL = "internal"
+
+REASON_CODES = frozenset(
+    {
+        REASON_OK,
+        REASON_STATE_UNREADABLE,
+        REASON_CONFIG_UNREADABLE,
+        REASON_PROVIDER_UNREADABLE,
+        REASON_PROVIDER_EMPTY,
+        REASON_SECRET_UNREADABLE,
+        REASON_CONTROLLER_UNREACHABLE,
+        REASON_REQUIRED_GROUP_DOWN,
+        REASON_INTERNAL,
+    }
+)
+
+REASON_MESSAGES = {
+    REASON_STATE_UNREADABLE: "deployment state unreadable",
+    REASON_CONFIG_UNREADABLE: "rendered config unreadable",
+    REASON_PROVIDER_UNREADABLE: "provider file unreadable",
+    REASON_PROVIDER_EMPTY: "provider file has no nodes",
+    REASON_SECRET_UNREADABLE: "controller secret not readable by the snapshot job",
+    REASON_CONTROLLER_UNREACHABLE: "loopback controller unreachable",
+    REASON_REQUIRED_GROUP_DOWN: "a required routing group has no live node",
+    REASON_INTERNAL: "snapshot collector failed",
+}
+
+_ENDPOINT_STATES = frozenset({"ok", "empty", "unreachable"})
+_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]{1,16})?$")
+_MEMBER_RE = re.compile(r"^member-\d{1,4}$")
+_RULE_TYPE_RE = re.compile(r"^[A-Z0-9-]{1,24}$")
+_MAX_COUNT = 1_000_000
+
+_TOP_KEYS = frozenset(
+    {
+        "schema",
+        "version",
+        "collected_at",
+        "reason",
+        "mode",
+        "health",
+        "controller",
+        "endpoint_health",
+        "providers",
+        "groups",
+        "rules",
+    }
+)
+_HEALTH_KEYS = frozenset({"state", "reasons"})
+_CONTROLLER_KEYS = frozenset({"reachable", "version"})
+_ENDPOINT_KEYS = frozenset({"controller", "providers"})
+_PROVIDER_KEYS = frozenset({"name", "total", "alive"})
+_GROUP_KEYS = frozenset({"name", "type", "matched", "now", "alive"})
+_RULES_KEYS = frozenset({"total", "direct", "by_type"})
+
+
+def freshness_limit(environ: dict[str, str] | None = None) -> int:
+    """Seconds a snapshot stays trustworthy; ``MPM_SNAPSHOT_MAX_AGE_SECONDS``."""
+    env = os.environ if environ is None else environ
+    raw = (env.get("MPM_SNAPSHOT_MAX_AGE_SECONDS") or "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return max(60, min(86400, value))
+    # Three missed one-minute ticks, but never under three minutes.
+    from .snapshot_job import snapshot_interval_seconds
+
+    return max(180, snapshot_interval_seconds(environ) * 3)
+
+
+# ---- writer ---------------------------------------------------------------
+
+
+def collect_snapshot(ctx: Any, *, now: float | None = None) -> dict[str, Any]:
+    """Build the whitelisted snapshot document from the live host (root only).
+
+    Every failure degrades to a reason code: the snapshot job still publishes a
+    document so a non-root reader can see *why* diagnostics are limited.  Raw
+    exception text and controller payloads never reach the document.
+    """
+    layout: Layout = ctx.layout
+    reasons: list[str] = []
+    mode: str | None = None
+    specs: list[dict[str, Any]] = []
+    names: list[str] = []
+    rules = {"total": 0, "direct": 0, "by_type": {}}
+
+    from .lifecycle import DeploymentState, load_state
+
+    try:
+        state = load_state(layout) or DeploymentState()
+        mode = state.mode or None
+    except Exception:  # noqa: BLE001 - reported as a reason code
+        reasons.append(REASON_STATE_UNREADABLE)
+
+    try:
+        config_text = read_text_strict(layout.config)
+        specs = config_mod.group_specs(config_text)
+        rules = _rule_summary(config_text)
+    except Exception:  # noqa: BLE001 - reported as a reason code
+        reasons.append(REASON_CONFIG_UNREADABLE)
+
+    try:
+        names = config_mod.provider_node_names(read_text_strict(layout.provider_file))
+        if not names:
+            reasons.append(REASON_PROVIDER_EMPTY)
+    except FailClosed:
+        # ``read_text_strict`` wraps both missing and unreadable files; a
+        # missing provider is a normal pre-install state.
+        reasons.append(
+            REASON_PROVIDER_EMPTY
+            if not os.path.exists(layout.provider_file)
+            else REASON_PROVIDER_UNREADABLE
+        )
+    except Exception:  # noqa: BLE001 - reported as a reason code
+        reasons.append(REASON_PROVIDER_UNREADABLE)
+
+    controller = {"reachable": False, "version": None}
+    proxies: dict[str, Any] = {}
+    provider_rows: list[dict[str, Any]] = []
+    endpoint_states: dict[str, str] = {}
+    try:
+        secrets = ctx.secrets()
+    except FailClosed:
+        reasons.append(REASON_SECRET_UNREADABLE)
+    else:
+        try:
+            client = ctx.controller(secrets.controller_secret)
+            version = client.version().get("version")
+            controller["version"] = _safe_version(version)
+            payload = client.proxies()
+            table = payload.get("proxies") if isinstance(payload, dict) else None
+            if isinstance(table, dict):
+                proxies = {str(name): item for name, item in table.items() if isinstance(item, dict)}
+            provider_rows, endpoint_states = _provider_summary(client, proxies)
+            controller["reachable"] = True
+        except (ControllerError, FailClosed, OSError, ValueError):
+            controller["reachable"] = False
+            provider_rows = []
+            endpoint_states = {}
+            reasons.append(REASON_CONTROLLER_UNREACHABLE)
+        except Exception:  # noqa: BLE001 - never echo the exception body
+            controller["reachable"] = False
+            provider_rows = []
+            endpoint_states = {}
+            reasons.append(REASON_CONTROLLER_UNREACHABLE)
+
+    groups = _group_rows(specs, names, proxies)
+
+    from .lifecycle import REQUIRED_HEALTHY_GROUPS
+
+    if any(
+        row["name"] in REQUIRED_HEALTHY_GROUPS and row["alive"] is False for row in groups
+    ):
+        reasons.append(REASON_REQUIRED_GROUP_DOWN)
+    health_reasons = sorted({reason for reason in reasons if reason in REASON_CODES})
+    health_state = "DEGRADED" if health_reasons else "OK"
+    stamp = int(now if now is not None else time.time())
+    document = {
+        "schema": SNAPSHOT_SCHEMA,
+        "version": SNAPSHOT_VERSION,
+        "collected_at": stamp,
+        "reason": health_reasons[0] if health_reasons else REASON_OK,
+        "mode": mode,
+        "health": {"state": health_state, "reasons": health_reasons},
+        "controller": controller,
+        "endpoint_health": {
+            "controller": "ok" if controller["reachable"] else "unreachable",
+            "providers": endpoint_states,
+        },
+        "providers": provider_rows,
+        "groups": groups,
+        "rules": rules,
+    }
+    validate_document(document)
+    return document
+
+
+def _safe_version(value: Any) -> str | None:
+    text = str(value or "").strip()
+    return text if _VERSION_RE.fullmatch(text) else None
+
+
+def _provider_summary(client: Any, proxies: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    payload = client.providers()
+    entries = payload.get("providers") if isinstance(payload, dict) else {}
+    entries = entries if isinstance(entries, dict) else {}
+    rows: list[dict[str, Any]] = []
+    states: dict[str, str] = {}
+    for name in PROVIDER_NAMES:
+        info = entries.get(name)
+        if not isinstance(info, dict):
+            continue
+        nodes = info.get("all") or info.get("vehicle") or info.get("proxies") or []
+        total = 0
+        alive = 0
+        for item in nodes if isinstance(nodes, list) else []:
+            node_name = str(item.get("name") or "") if isinstance(item, dict) else str(item)
+            if not node_name:
+                continue
+            total += 1
+            flag = item.get("alive") if isinstance(item, dict) else None
+            if flag is None:
+                entry = proxies.get(node_name)
+                flag = entry.get("alive") if isinstance(entry, dict) else None
+            if flag is True:
+                alive += 1
+        rows.append({"name": name, "total": min(total, _MAX_COUNT), "alive": min(alive, total)})
+        states[name] = "ok" if alive else "empty"
+    return rows, states
+
+
+def _filtered_members(names: list[str], pattern: str) -> list[str]:
+    parts = pattern.split("`")
+    return [name for name in names if any(policy.matches(name, part) for part in parts)]
+
+
+def _group_rows(
+    specs: list[dict[str, Any]], names: list[str], proxies: dict[str, Any]
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for spec in specs:
+        name = spec.get("name")
+        if name not in SNAPSHOT_GROUPS:
+            continue
+        matched: int | None = None
+        members: list[str] = []
+        if spec.get("uses_provider"):
+            if spec.get("filter"):
+                members = _filtered_members(names, spec["filter"])
+                matched = len(members)
+            else:
+                members = list(dict.fromkeys([*spec.get("proxies", []), *names]))
+                matched = len(members)
+        else:
+            members = [str(item) for item in spec.get("proxies", [])]
+        row = {
+            "name": name,
+            "type": str(spec.get("type") or ""),
+            "matched": matched,
+            "now": None,
+            "alive": None,
+        }
+        item = proxies.get(name)
+        if isinstance(item, dict):
+            alive = item.get("alive")
+            row["alive"] = bool(alive) if alive is not None else None
+            selected = item.get("now")
+            if isinstance(selected, str) and selected in members:
+                row["now"] = f"member-{members.index(selected) + 1}"
+        rows.append(row)
+    return rows
+
+
+def _rule_summary(text: str) -> dict[str, Any]:
+    yaml = config_mod._yaml()
+    document = yaml.safe_load(text)
+    raw = document.get("rules") if isinstance(document, dict) else None
+    by_type: dict[str, int] = {}
+    direct = 0
+    total = 0
+    for rule in raw if isinstance(raw, list) else []:
+        if not isinstance(rule, str) or not rule.strip():
+            continue
+        head = rule.split(",", 1)[0].strip().upper()
+        if not _RULE_TYPE_RE.fullmatch(head):
+            continue
+        total += 1
+        by_type[head] = by_type.get(head, 0) + 1
+        if rule.rsplit(",", 1)[-1].strip().upper() == "DIRECT":
+            direct += 1
+    return {"total": total, "direct": direct, "by_type": dict(sorted(by_type.items()))}
+
+
+def write_snapshot(layout: Layout, document: dict[str, Any], *, require_root_owner: bool = True) -> str:
+    """Atomically publish ``document`` as the fixed 0644 snapshot file.
+
+    The directory must be a real (non-symlink) directory that is not writable
+    by group/other - and owned by ``root:wheel`` in production.  Writing the
+    temp file inside that directory and ``os.replace``-ing it keeps a reader
+    from ever seeing a partial snapshot and keeps a symlink planted in the
+    target path irrelevant (the replace removes the link itself).
+    """
+    validate_document(document)
+    directory = layout.diagnostics_dir
+    if os.path.lexists(directory):
+        # An existing directory is audited before anything touches it: a
+        # symlink planted here or a group/other-writable mode is refused, not
+        # silently "fixed" by a chmod.
+        _check_directory(directory, require_root_owner=require_root_owner)
+    else:
+        ensure_dir(directory, 0o755)
+        _check_directory(directory, require_root_owner=require_root_owner)
+    payload = json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+    size = len(payload.encode("utf-8"))
+    if size > SNAPSHOT_MAX_BYTES:
+        raise FailClosed(f"diagnostics snapshot would exceed {SNAPSHOT_MAX_BYTES} bytes")
+    write_atomic(layout.diagnostics_snapshot, payload, mode=SNAPSHOT_MODE, mkdir=False)
+    _check_snapshot_stat(os.stat(layout.diagnostics_snapshot, follow_symlinks=False), expected_uid=None)
+    return payload
+
+
+def _check_directory(path: str, *, require_root_owner: bool) -> None:
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise FailClosed(f"diagnostics directory missing: {path} ({_errno_name(exc)})") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise FailClosed(f"refusing symlinked diagnostics directory: {path}")
+    if not stat.S_ISDIR(info.st_mode):
+        raise FailClosed(f"diagnostics path is not a directory: {path}")
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        raise FailClosed(f"diagnostics directory is writable by group/other: {path}")
+    if require_root_owner and (info.st_uid != SNAPSHOT_UID or info.st_gid != SNAPSHOT_UID):
+        raise FailClosed(f"diagnostics directory must be owned by root:wheel: {path}")
+
+
+# ---- reader ---------------------------------------------------------------
+
+
+def read_snapshot(
+    path: str,
+    *,
+    expected_uid: int = SNAPSHOT_UID,
+    max_age_seconds: float = 900.0,
+    now: float | None = None,
+    max_bytes: int = SNAPSHOT_MAX_BYTES,
+) -> dict[str, Any]:
+    """Read and strictly validate the diagnostics snapshot.
+
+    ``expected_uid`` and ``max_age_seconds`` exist so tests can state their own
+    host facts; production calls the defaults (root-owned, fresh).
+    """
+    if os.path.islink(path):
+        raise FailClosed("refusing symlinked diagnostics snapshot")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise FailClosed(f"diagnostics snapshot unavailable: {_errno_name(exc)}") from exc
+    try:
+        info = os.fstat(descriptor)
+        _check_snapshot_stat(info, expected_uid=expected_uid)
+        if info.st_size <= 0:
+            raise FailClosed("diagnostics snapshot is empty")
+        if info.st_size > max_bytes:
+            raise FailClosed(f"diagnostics snapshot exceeds {max_bytes} bytes")
+        raw = os.read(descriptor, int(info.st_size) + 1)
+    finally:
+        os.close(descriptor)
+    if len(raw) > max_bytes:
+        raise FailClosed(f"diagnostics snapshot exceeds {max_bytes} bytes")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise FailClosed("diagnostics snapshot is not valid UTF-8 JSON") from exc
+    validate_document(document)
+    _check_freshness(document, max_age_seconds=max_age_seconds, now=now)
+    return document
+
+
+def _check_snapshot_stat(info: os.stat_result, *, expected_uid: int | None) -> None:
+    if not stat.S_ISREG(info.st_mode):
+        raise FailClosed("diagnostics snapshot is not a regular file")
+    if expected_uid is not None and info.st_uid != expected_uid:
+        raise FailClosed(
+            f"diagnostics snapshot must be owned by uid {expected_uid} "
+            f"(found uid {info.st_uid})"
+        )
+    mode = stat.S_IMODE(info.st_mode)
+    if mode != SNAPSHOT_MODE:
+        raise FailClosed(f"diagnostics snapshot mode must be 0644 (found {mode:o})")
+
+
+def _errno_name(exc: OSError) -> str:
+    if getattr(exc, "errno", None) in (errno.ELOOP, errno.EMLINK):
+        return "symlink"
+    if getattr(exc, "errno", None) == errno.ENOENT:
+        return "missing"
+    if getattr(exc, "errno", None) == errno.EACCES:
+        return "EACCES"
+    return f"errno={getattr(exc, 'errno', '?')}"
+
+
+def _check_freshness(document: dict[str, Any], *, max_age_seconds: float, now: float | None) -> None:
+    stamp = document["collected_at"]
+    current = time.time() if now is None else float(now)
+    age = current - stamp
+    if age < -SNAPSHOT_FUTURE_SKEW:
+        raise FailClosed("diagnostics snapshot timestamp is in the future")
+    if age > float(max_age_seconds):
+        raise FailClosed(
+            f"diagnostics snapshot is stale ({int(age)}s old, limit {int(max_age_seconds)}s); "
+            "run `mihomo-proxy-management status` again after the next snapshot tick"
+        )
+
+
+# ---- schema ---------------------------------------------------------------
+
+
+def validate_document(document: Any) -> None:
+    """Reject anything outside the whitelisted schema (writer and reader share)."""
+    _mapping(document, "snapshot")
+    _keys(document, _TOP_KEYS, "snapshot")
+    if document["schema"] != SNAPSHOT_SCHEMA:
+        raise FailClosed("diagnostics snapshot has an unknown schema")
+    _int(document["version"], "version", minimum=0, maximum=1000)
+    if document["version"] != SNAPSHOT_VERSION:
+        raise FailClosed(
+            f"diagnostics snapshot schema version {document['version']} is not supported"
+        )
+    _int(document["collected_at"], "collected_at", minimum=0)
+    _enum(document["reason"], REASON_CODES, "reason")
+    if document["mode"] is not None:
+        _enum(document["mode"], frozenset({"tun", "mixed"}), "mode")
+
+    health = _mapping(document["health"], "health")
+    _keys(health, _HEALTH_KEYS, "health")
+    _enum(health["state"], frozenset({"OK", "DEGRADED", "FAILED"}), "health.state")
+    _list(health["reasons"], "health.reasons")
+    for index, reason in enumerate(health["reasons"]):
+        _enum(reason, REASON_CODES, f"health.reasons[{index}]")
+
+    controller = _mapping(document["controller"], "controller")
+    _keys(controller, _CONTROLLER_KEYS, "controller")
+    _bool(controller["reachable"], "controller.reachable")
+    if controller["version"] is not None:
+        _string(controller["version"], "controller.version", pattern=_VERSION_RE)
+
+    endpoints = _mapping(document["endpoint_health"], "endpoint_health")
+    _keys(endpoints, _ENDPOINT_KEYS, "endpoint_health")
+    _enum(endpoints["controller"], frozenset({"ok", "unreachable"}), "endpoint_health.controller")
+    providers_map = _mapping(endpoints["providers"], "endpoint_health.providers")
+    for name, state in providers_map.items():
+        if name not in PROVIDER_NAMES:
+            raise FailClosed("diagnostics snapshot has an unknown provider")
+        _enum(state, _ENDPOINT_STATES, "endpoint_health.providers")
+
+    _list(document["providers"], "providers")
+    for index, row in enumerate(document["providers"]):
+        _mapping(row, f"providers[{index}]")
+        _keys(row, _PROVIDER_KEYS, f"providers[{index}]")
+        if row["name"] not in PROVIDER_NAMES:
+            raise FailClosed("diagnostics snapshot has an unknown provider")
+        _int(row["total"], f"providers[{index}].total", minimum=0, maximum=_MAX_COUNT)
+        _int(row["alive"], f"providers[{index}].alive", minimum=0, maximum=row["total"])
+
+    _list(document["groups"], "groups")
+    seen: set[str] = set()
+    for index, row in enumerate(document["groups"]):
+        _mapping(row, f"groups[{index}]")
+        _keys(row, _GROUP_KEYS, f"groups[{index}]")
+        name = row["name"]
+        if name not in SNAPSHOT_GROUPS:
+            raise FailClosed("diagnostics snapshot has an unknown group")
+        if name in seen:
+            raise FailClosed("diagnostics snapshot repeats a group")
+        seen.add(name)
+        _enum(row["type"], GROUP_TYPES, f"groups[{index}].type")
+        if row["matched"] is not None:
+            _int(row["matched"], f"groups[{index}].matched", minimum=0, maximum=_MAX_COUNT)
+        if row["now"] is not None:
+            _string(row["now"], f"groups[{index}].now", pattern=_MEMBER_RE)
+        if row["alive"] is not None:
+            _bool(row["alive"], f"groups[{index}].alive")
+
+    rules = _mapping(document["rules"], "rules")
+    _keys(rules, _RULES_KEYS, "rules")
+    _int(rules["total"], "rules.total", minimum=0, maximum=_MAX_COUNT)
+    _int(rules["direct"], "rules.direct", minimum=0, maximum=rules["total"])
+    by_type = _mapping(rules["by_type"], "rules.by_type")
+    for rule_type, count in by_type.items():
+        if not _RULE_TYPE_RE.fullmatch(str(rule_type)):
+            raise FailClosed("diagnostics snapshot has an unknown rule type")
+        _int(count, f"rules.by_type.{rule_type}", minimum=0, maximum=rules["total"])
+
+
+def _mapping(value: Any, where: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise FailClosed(f"diagnostics snapshot {where} must be an object")
+    for key in value:
+        if not isinstance(key, str) or not key or len(key) > 64:
+            raise FailClosed(f"diagnostics snapshot {where} has an invalid key")
+    return value
+
+
+def _keys(value: dict[str, Any], expected: frozenset[str], where: str) -> None:
+    actual = frozenset(value)
+    if actual != expected:
+        raise FailClosed(f"diagnostics snapshot {where} has unexpected fields")
+
+
+def _list(value: Any, where: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise FailClosed(f"diagnostics snapshot {where} must be a list")
+    if len(value) > 256:
+        raise FailClosed(f"diagnostics snapshot {where} is too long")
+    return value
+
+
+def _int(value: Any, where: str, *, minimum: int, maximum: int | None = None) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise FailClosed(f"diagnostics snapshot {where} must be an integer")
+    if value < minimum or (maximum is not None and value > maximum):
+        raise FailClosed(f"diagnostics snapshot {where} is out of range")
+    return value
+
+
+def _bool(value: Any, where: str) -> bool:
+    if not isinstance(value, bool):
+        raise FailClosed(f"diagnostics snapshot {where} must be a boolean")
+    return value
+
+
+def _string(value: Any, where: str, *, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise FailClosed(f"diagnostics snapshot {where} has an invalid value")
+    return value
+
+
+def _enum(value: Any, allowed: frozenset[str], where: str) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise FailClosed(f"diagnostics snapshot {where} has an invalid value")
+    return value
+
+
+__all__ = [
+    "PROVIDER_NAMES",
+    "REASON_CODES",
+    "REASON_MESSAGES",
+    "SNAPSHOT_GROUPS",
+    "SNAPSHOT_MAX_BYTES",
+    "SNAPSHOT_MODE",
+    "SNAPSHOT_SCHEMA",
+    "SNAPSHOT_UID",
+    "SNAPSHOT_VERSION",
+    "collect_snapshot",
+    "freshness_limit",
+    "read_snapshot",
+    "validate_document",
+    "write_snapshot",
+]

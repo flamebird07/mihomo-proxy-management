@@ -862,6 +862,25 @@ tail /Library/Application\ Support/mihomo-proxy-management/logs/feishu-sync.out.
 tail /Library/Application\ Support/mihomo-proxy-management/logs/feishu-bitable-sync.log
 ```
 
+### 非 root 只读诊断（snapshot LaunchDaemon）
+
+新增 system LaunchDaemon `com.mihomo-proxy-management.snapshot`：每
+`MPM_SNAPSHOT_INTERVAL_SECONDS`（默认 60 秒，夹在 `[30, 3600]`）以 root 身份采集一次只读
+状态，原子写入 `support/diagnostics/status.json`（目录 0755、文件 0644、`root:wheel`）。
+
+* **采集面**：只调用回环认证控制器的 `/version`、`/proxies`、`/providers`，绝不触发
+  healthcheck。文档字段严格白名单：组名/类型/匹配数/存活数与**匿名选中项**
+  （`member-N`）、provider 存活计数、规则摘要、采集时间与原因码。原始响应、真实节点名、
+  规则正文、异常文本与任何凭据都不会落盘。
+* **消费面**：普通用户运行 `status` / `health` / `groups` 时不读秘密文件、不连控制器、
+  不探测存活，只读该快照。读取端强制校验 root 属主、恰好 0644、普通文件、`O_NOFOLLOW`、
+  大小上限、schema 版本与新鲜度（默认 `max(180s, 3×interval)`，可用
+  `MPM_SNAPSHOT_MAX_AGE_SECONDS` 覆盖）；缺失/过期/被篡改时 fail closed 并提示以 root
+  重跑。
+* **生命周期**：`install` bootstrap（无 RunAtLoad，首轮在下个 interval）、`uninstall`
+  bootout + `launchctl disable` 并删除 plist。plist 审计要求无 RunAtLoad/KeepAlive、
+  `StartInterval ≥ 30` 的整数、入口为 `mpm_macos.snapshot_job`、禁止 shell/秘密/URL。
+
 ### `groups`：分组匹配/存活诊断
 
 回答「为什么出口总是香港 / 其他节点为什么不可用」：

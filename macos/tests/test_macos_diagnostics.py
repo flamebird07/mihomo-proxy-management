@@ -1,0 +1,411 @@
+"""Non-root diagnostics snapshot: strict schema, safe reads, zero leaks.
+
+Host-free: the controller, provider file and rendered config are sandbox
+artifacts; the snapshot reader is given this host's uid explicitly (production
+defaults to root-owned files and is never weakened by these tests).
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import plistlib
+import shutil
+import stat
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+import yaml
+
+from mpm_common.controller_health import ControllerError
+from mpm_common.errors import FailClosed
+from mpm_macos import cli, config as config_mod, diagnostics, lifecycle, plist, snapshot_job
+
+from macos_test_support import (
+    CONFIG_TEMPLATE,
+    FakeController,
+    make_context,
+    prepare_install,
+)
+
+pytestmark = pytest.mark.macos
+
+SECRET = "canary-" + "a" * 24
+URL = "https://sub.example.invalid/subscription"
+NODES = ["美国-01", "香港-01", "日本-01"]
+STAMP = 1_700_000_000
+
+
+class _NowController(FakeController):
+    """Reports a real provider node as the selected member of a group."""
+
+    def __init__(self, selected: str = "美国-01", **kwargs) -> None:
+        super().__init__(group_alive={"AUTO-FOREIGN": True, "GPT": True}, **kwargs)
+        self.selected = selected
+
+    def proxies(self, **_kwargs):
+        payload = super().proxies()
+        payload["proxies"]["AUTO-FOREIGN"]["now"] = self.selected
+        payload["proxies"]["GPT"]["now"] = self.selected
+        return payload
+
+
+def _setup(tmp_path, *, controller=None):
+    ctx = make_context(tmp_path)
+    os.makedirs(ctx.layout.providers, exist_ok=True)
+    os.makedirs(ctx.layout.state_dir, exist_ok=True)
+    Path(ctx.layout.provider_file).write_text(
+        yaml.safe_dump(
+            {"proxies": [{"name": name, "type": "ss"} for name in NODES]},
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    text = config_mod.render(
+        CONFIG_TEMPLATE.read_text(encoding="utf-8"),
+        secret=SECRET,
+        subscription_url=URL,
+        interval_minutes=60,
+        mode="tun",
+    )
+    Path(ctx.layout.config).write_text(text, encoding="utf-8")
+    ctx.controller_factory = lambda _secret: controller or _NowController()
+    return ctx
+
+
+def _collect(ctx, *, now=STAMP):
+    return diagnostics.collect_snapshot(ctx, now=now)
+
+
+def _write(ctx, document):
+    return diagnostics.write_snapshot(ctx.layout, document, require_root_owner=False)
+
+
+def _read(ctx, *, now=STAMP, max_age=900):
+    return diagnostics.read_snapshot(
+        ctx.layout.diagnostics_snapshot,
+        expected_uid=os.getuid(),
+        max_age_seconds=max_age,
+        now=now,
+    )
+
+
+def test_snapshot_round_trip_whitelists_fields_and_hides_names(tmp_path):
+    ctx = _setup(tmp_path)
+
+    document = _collect(ctx)
+    payload = _write(ctx, document)
+    reread = _read(ctx)
+
+    assert reread["schema"] == diagnostics.SNAPSHOT_SCHEMA
+    assert reread["version"] == diagnostics.SNAPSHOT_VERSION
+    assert reread["collected_at"] == STAMP
+    assert reread["mode"] == "tun"
+    rows = {row["name"]: row for row in reread["groups"]}
+    assert rows["AUTO-FOREIGN"]["alive"] is True
+    # The selected node is published as an anonymous member index, never a name.
+    assert rows["AUTO-FOREIGN"]["now"] == "member-1"
+    assert rows["GROKBOT-US"]["matched"] == 1
+    assert reread["rules"]["total"] > 0
+    assert reread["rules"]["direct"] > 0
+    assert reread["providers"][0]["name"] == "subscription"
+
+    for canary in (SECRET, URL, *NODES):
+        assert canary not in payload
+    assert "https://" not in payload
+
+
+def test_snapshot_rejects_a_stale_document(tmp_path):
+    ctx = _setup(tmp_path)
+    _write(ctx, _collect(ctx))
+
+    with pytest.raises(FailClosed, match="stale"):
+        _read(ctx, now=STAMP + 1000, max_age=60)
+
+
+def test_snapshot_rejects_a_future_timestamp(tmp_path):
+    ctx = _setup(tmp_path)
+    _write(ctx, _collect(ctx, now=STAMP + 600))
+
+    with pytest.raises(FailClosed, match="future"):
+        _read(ctx, now=STAMP)
+
+
+def test_snapshot_rejects_forged_or_tampered_structures(tmp_path):
+    ctx = _setup(tmp_path)
+    document = _collect(ctx)
+    _write(ctx, document)
+
+    mutated = deepcopy(document)
+    mutated["version"] = diagnostics.SNAPSHOT_VERSION + 1
+    with pytest.raises(FailClosed):
+        diagnostics.validate_document(mutated)
+
+    mutated = deepcopy(document)
+    mutated["schema"] = "something.else"
+    with pytest.raises(FailClosed):
+        diagnostics.validate_document(mutated)
+
+    mutated = deepcopy(document)
+    mutated["groups"][0]["name"] = "EVIL-GROUP"
+    with pytest.raises(FailClosed):
+        diagnostics.validate_document(mutated)
+
+    mutated = deepcopy(document)
+    mutated["groups"][0]["now"] = "美国-01"
+    with pytest.raises(FailClosed):
+        diagnostics.validate_document(mutated)
+
+    mutated = deepcopy(document)
+    mutated["reason"] = "free text from a traceback"
+    with pytest.raises(FailClosed):
+        diagnostics.validate_document(mutated)
+
+    mutated = deepcopy(document)
+    mutated["extra"] = {"anything": "goes"}
+    with pytest.raises(FailClosed):
+        diagnostics.validate_document(mutated)
+
+
+def test_snapshot_credential_bait_is_rejected_without_echo(tmp_path):
+    ctx = _setup(tmp_path)
+    document = _collect(ctx)
+
+    bait = SECRET
+    mutated = deepcopy(document)
+    mutated["groups"][0]["name"] = bait
+    with pytest.raises(FailClosed) as excinfo:
+        diagnostics.validate_document(mutated)
+    assert bait not in str(excinfo.value)
+
+    mutated = deepcopy(document)
+    mutated["controller"]["version"] = bait
+    with pytest.raises(FailClosed):
+        diagnostics.validate_document(mutated)
+
+    mutated = deepcopy(document)
+    mutated["providers"][0]["name"] = bait
+    with pytest.raises(FailClosed) as excinfo:
+        diagnostics.validate_document(mutated)
+    assert bait not in str(excinfo.value)
+
+
+def test_snapshot_reader_rejects_a_symlink(tmp_path):
+    ctx = _setup(tmp_path)
+    _write(ctx, _collect(ctx))
+    link = Path(ctx.layout.diagnostics_dir) / "link.json"
+    link.symlink_to(ctx.layout.diagnostics_snapshot)
+
+    with pytest.raises(FailClosed):
+        diagnostics.read_snapshot(str(link), expected_uid=os.getuid(), now=STAMP)
+
+
+def test_snapshot_reader_rejects_wrong_owner_and_mode(tmp_path):
+    ctx = _setup(tmp_path)
+    _write(ctx, _collect(ctx))
+    path = ctx.layout.diagnostics_snapshot
+
+    with pytest.raises(FailClosed, match="owned by uid"):
+        diagnostics.read_snapshot(path, expected_uid=os.getuid() + 1, now=STAMP)
+
+    if os.name != "nt":
+        os.chmod(path, 0o666)
+        with pytest.raises(FailClosed, match="0644"):
+            diagnostics.read_snapshot(path, expected_uid=os.getuid(), now=STAMP)
+
+
+def test_snapshot_reader_rejects_an_oversized_file(tmp_path):
+    ctx = _setup(tmp_path)
+    _write(ctx, _collect(ctx))
+
+    with pytest.raises(FailClosed, match="exceeds"):
+        diagnostics.read_snapshot(
+            ctx.layout.diagnostics_snapshot,
+            expected_uid=os.getuid(),
+            max_bytes=64,
+        )
+
+
+def test_snapshot_writer_rejects_an_unsafe_directory(tmp_path):
+    ctx = _setup(tmp_path)
+    os.makedirs(ctx.layout.diagnostics_dir, exist_ok=True)
+    if os.name == "nt":
+        return
+    os.chmod(ctx.layout.diagnostics_dir, 0o777)
+    with pytest.raises(FailClosed, match="writable by group/other"):
+        _write(ctx, _collect(ctx))
+
+    # A symlink where the directory belongs is refused before any chmod can
+    # follow it into the link target.
+    shutil.rmtree(ctx.layout.diagnostics_dir)
+    os.symlink(str(tmp_path), ctx.layout.diagnostics_dir)
+    with pytest.raises(FailClosed, match="symlinked diagnostics directory"):
+        diagnostics.write_snapshot(ctx.layout, _collect(ctx), require_root_owner=False)
+
+
+def test_collect_degrades_to_reason_codes_when_the_controller_is_down(tmp_path):
+    class _DownController(FakeController):
+        def version(self, **_kwargs):
+            raise ControllerError("boom: secret=" + SECRET)
+
+        def proxies(self, **_kwargs):
+            raise ControllerError("boom: secret=" + SECRET)
+
+        def providers(self, **_kwargs):
+            raise ControllerError("boom: secret=" + SECRET)
+
+    ctx = _setup(tmp_path, controller=_DownController())
+
+    document = _collect(ctx)
+    payload = _write(ctx, document)
+
+    assert document["health"]["state"] == "DEGRADED"
+    assert diagnostics.REASON_CONTROLLER_UNREACHABLE in document["health"]["reasons"]
+    assert document["controller"]["reachable"] is False
+    # The exception body (which even carried the secret in this test) is gone.
+    assert "boom" not in payload
+    assert SECRET not in payload
+
+
+def test_snapshot_job_writes_the_fixed_path(tmp_path):
+    ctx = _setup(tmp_path)
+
+    assert snapshot_job.run_snapshot(ctx, say=lambda _line: None) == 0
+    assert os.path.isfile(ctx.layout.diagnostics_snapshot)
+    document = _read(ctx, now=document_now(ctx))
+    assert document["schema"] == diagnostics.SNAPSHOT_SCHEMA
+
+
+def document_now(ctx):
+    with open(ctx.layout.diagnostics_snapshot, "r", encoding="utf-8") as handle:
+        return json.load(handle)["collected_at"]
+
+
+def _non_root_context(tmp_path, document):
+    ctx = _setup(tmp_path)
+    _write(ctx, document)
+    ctx.geteuid = lambda: 501
+    ctx.snapshot_reader = lambda path: diagnostics.read_snapshot(
+        path, expected_uid=os.getuid(), max_age_seconds=3600, now=STAMP
+    )
+    ctx.controller_factory = lambda _secret: (_ for _ in ()).throw(
+        AssertionError("a non-root diagnostic must not call the controller")
+    )
+    ctx.secrets = lambda: (_ for _ in ()).throw(
+        AssertionError("a non-root diagnostic must not read the secret file")
+    )
+    return ctx
+
+
+def _run_json(ctx, argv):
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    code = cli.main(
+        argv,
+        stdout=stdout,
+        stderr=stderr,
+        context_factory=lambda _args: ctx,
+    )
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+def test_non_root_status_health_groups_read_only_the_snapshot(tmp_path):
+    document = _collect(_setup(tmp_path))
+    ctx = _non_root_context(tmp_path, document)
+
+    code, out, err = _run_json(ctx, ["status", "--json"])
+    assert code == 0, err
+    payload = json.loads(out)["data"]
+    assert payload["source"] == "snapshot"
+    assert payload["health"]["state"] == "OK"
+
+    code, out, _err = _run_json(ctx, ["health", "--json"])
+    assert code == 0
+    assert json.loads(out)["data"]["source"] == "snapshot"
+
+    code, out, _err = _run_json(ctx, ["groups", "--json"])
+    assert code == 0
+    groups = json.loads(out)["data"]["groups"]
+    now_values = [row["now"] for row in groups if row["now"]]
+    assert now_values and all(str(value).startswith("member-") for value in now_values)
+
+    combined = out + err + json.dumps(payload)
+    for canary in (SECRET, URL, *NODES):
+        assert canary not in combined
+
+
+def test_non_root_diagnostics_fail_closed_on_a_stale_snapshot(tmp_path):
+    document = _collect(_setup(tmp_path))
+    ctx = _non_root_context(tmp_path, document)
+    ctx.snapshot_reader = lambda path: diagnostics.read_snapshot(
+        path, expected_uid=os.getuid(), max_age_seconds=0.5, now=STAMP + 100
+    )
+
+    code, _out, err = _run_json(ctx, ["status"])
+
+    assert code != 0
+    assert "stale" in err
+    assert SECRET not in err
+
+
+def test_install_registers_and_uninstall_removes_the_snapshot_job(tmp_path):
+    from macos_test_support import LaunchdHarness
+
+    ctx = _setup(tmp_path)
+    prepare_install(ctx, controller=_NowController())
+    harness = LaunchdHarness.attached(ctx.executor)
+    harness.layout = ctx.layout
+
+    report = lifecycle.install(ctx, quiet=True, skip_start=True)
+    assert report.status == "OK", report.messages
+    assert harness.snapshot_loaded is True
+    assert harness.snapshot_disabled is False
+    assert os.path.isfile(ctx.layout.snapshot_plist)
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat(ctx.layout.snapshot_plist).st_mode) == 0o644
+
+    document = plistlib.loads(Path(ctx.layout.snapshot_plist).read_bytes())
+    assert document["StartInterval"] == snapshot_job.snapshot_interval_seconds(ctx.environ)
+    assert "mpm_macos.snapshot_job" in document["ProgramArguments"]
+
+    lifecycle.uninstall(ctx, quiet=True)
+    assert harness.snapshot_loaded is False
+    assert not os.path.exists(ctx.layout.snapshot_plist)
+
+
+def test_snapshot_plist_audit_rejects_drift(tmp_path):
+    path = Path(__file__).resolve().parents[1] / "templates" / (
+        "com.mihomo-proxy-management.snapshot.plist.template"
+    )
+    args = {
+        "label": "com.mihomo-proxy-management.snapshot",
+        "python": "/usr/bin/python3",
+        "package_dir": "/usr/local/share/mihomo-proxy-management/python",
+        "home_dir": "/Library/Application Support/mihomo-proxy-management",
+        "config": "/Library/Application Support/mihomo-proxy-management/config.yaml",
+        "binary": "/usr/local/libexec/mihomo-proxy-management/current/mihomo",
+        "run_dir": "/var/run/mihomo-proxy-management",
+        "log_out": "/Library/Application Support/mihomo-proxy-management/logs/snapshot.out.log",
+        "log_err": "/Library/Application Support/mihomo-proxy-management/logs/snapshot.err.log",
+        "sync_interval": "60",
+    }
+    rendered = plist.render_from_file(str(path), **args)
+    document = plistlib.loads(rendered.encode("utf-8"))
+    assert document["StartInterval"] == 60
+
+    document["StartInterval"] = 29
+    with pytest.raises(FailClosed):
+        plist.audit(document)
+
+    document["StartInterval"] = 60
+    document["KeepAlive"] = True
+    with pytest.raises(FailClosed):
+        plist.audit(document)
+
+    document.pop("KeepAlive")
+    document["ProgramArguments"] = ["/usr/bin/python3", "-m", "mpm_macos.feishu_sync"]
+    with pytest.raises(FailClosed):
+        plist.audit(document)

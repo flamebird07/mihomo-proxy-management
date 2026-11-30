@@ -32,6 +32,9 @@ READ_ONLY = ("preflight", "status", "health")
 
 def _context(tmp_path, flock):
     ctx = make_context(tmp_path)
+    # These tests exercise the privileged live path; the non-root snapshot path
+    # has its own tests in test_macos_diagnostics.py.
+    ctx.geteuid = lambda: 0
     ctx.flock = flock
     prepare_install(ctx)
     return ctx

@@ -42,12 +42,17 @@ XIGUA_IPPOOL_LABEL = f"com.{PROJECT}.xigua-ippool"
 #: core is in charge, because a fresh selector otherwise stays on its default
 #: member until the first hourly tick.
 NODE_PIPELINE_LABEL = f"com.{PROJECT}.node-pipeline"
+#: Fifth system job: publishes the read-only diagnostics snapshot (0644) that
+#: non-root ``status`` / ``health`` / ``groups`` consume.  StartInterval-driven,
+#: no RunAtLoad/KeepAlive - a missed tick only makes the snapshot staler.
+SNAPSHOT_LABEL = f"com.{PROJECT}.snapshot"
 BINARY_NAME = "mihomo"
 RUNNER_NAME = "runner"
 PLIST_NAME = f"{LABEL}.plist"
 BOOT_PLIST_NAME = f"{BOOT_LABEL}.plist"
 FEISHU_SYNC_PLIST_NAME = f"{FEISHU_SYNC_LABEL}.plist"
 NODE_PIPELINE_PLIST_NAME = f"{NODE_PIPELINE_LABEL}.plist"
+SNAPSHOT_PLIST_NAME = f"{SNAPSHOT_LABEL}.plist"
 
 SUPPORT_DIR_NAME = PROJECT
 RUN_DIR_NAME = PROJECT
@@ -86,6 +91,11 @@ class Layout:
     def node_pipeline_plist(self) -> str:
         """The node pipeline job (valid-node provider + stable GPT switch)."""
         return os.path.join(self.plist_dir, NODE_PIPELINE_PLIST_NAME)
+
+    @property
+    def snapshot_plist(self) -> str:
+        """The diagnostics snapshot job (non-root status/health/groups data)."""
+        return os.path.join(self.plist_dir, SNAPSHOT_PLIST_NAME)
 
     # ---- executables / read-only data ---------------------------------
     @property
@@ -145,6 +155,10 @@ class Layout:
     @property
     def node_pipeline_plist_template(self) -> str:
         return os.path.join(self.template_dir, NODE_PIPELINE_PLIST_NAME + ".template")
+
+    @property
+    def snapshot_plist_template(self) -> str:
+        return os.path.join(self.template_dir, SNAPSHOT_PLIST_NAME + ".template")
 
     @property
     def config_template(self) -> str:
@@ -287,6 +301,20 @@ class Layout:
         return os.path.join(self.state_dir, "node")
 
     @property
+    def diagnostics_dir(self) -> str:
+        """``root:wheel 0755`` directory holding the public diagnostics snapshot.
+
+        Deliberately **not** below ``state/`` (0700): ordinary users must be
+        able to read the snapshot without root, while the directory stays
+        non-writable for group/other so a user cannot plant or replace it.
+        """
+        return os.path.join(self.support, "diagnostics")
+
+    @property
+    def diagnostics_snapshot(self) -> str:
+        return os.path.join(self.diagnostics_dir, "status.json")
+
+    @property
     def logs(self) -> str:
         return os.path.join(self.support, "logs")
 
@@ -322,6 +350,14 @@ class Layout:
     def log_node_pipeline_err(self) -> str:
         return os.path.join(self.logs, "node-pipeline.err.log")
 
+    @property
+    def log_snapshot_out(self) -> str:
+        return os.path.join(self.logs, "snapshot.out.log")
+
+    @property
+    def log_snapshot_err(self) -> str:
+        return os.path.join(self.logs, "snapshot.err.log")
+
     # ---- runtime ------------------------------------------------------
     @property
     def run_dir(self) -> str:
@@ -349,6 +385,7 @@ class Layout:
             self.feishu_sync_plist,
             self.xigua_ippool_plist,
             self.node_pipeline_plist,
+            self.snapshot_plist,
         ]
 
     def to_target_path(self, path: str) -> str:
@@ -394,6 +431,7 @@ def managed_dirs(layout: Layout) -> list[tuple[str, int]]:
         (layout.template_dir, 0o755),
         (layout.scripts_dir, 0o755),
         (layout.support, 0o755),
+        (layout.diagnostics_dir, 0o755),
         (layout.providers, 0o700),
         (layout.state_dir, 0o700),
         (layout.feishu_state_dir, 0o700),
@@ -416,6 +454,8 @@ __all__ = [
     "PLIST_NAME",
     "PROJECT",
     "RUNNER_NAME",
+    "SNAPSHOT_LABEL",
+    "SNAPSHOT_PLIST_NAME",
     "Layout",
     "managed_dirs",
 ]

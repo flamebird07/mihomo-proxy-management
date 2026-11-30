@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from mpm_macos import config as config_mod, lifecycle
+from mpm_macos import config as config_mod, diagnostics, lifecycle
 
 from macos_test_support import CONFIG_TEMPLATE, FakeController, make_context
 
@@ -129,3 +129,27 @@ def test_groups_fails_closed_on_an_unreadable_config(tmp_path):
 
     with pytest.raises(Exception):
         lifecycle.groups(ctx)
+
+
+def test_groups_from_snapshot_anonymises_the_current_selection(tmp_path):
+    """A non-root ``groups`` only ever sees ``member-N``, never a node name."""
+
+    class _RecordingController(FakeController):
+        def proxies(self, **_kwargs):
+            payload = super().proxies()
+            payload["proxies"]["AUTO-FOREIGN"]["now"] = "香港-01"
+            return payload
+
+    ctx = _setup(tmp_path, ["香港-01", "美国-01"], controller=_RecordingController())
+    stamp = 1_700_000_000
+    document = diagnostics.collect_snapshot(ctx, now=stamp)
+    diagnostics.write_snapshot(ctx.layout, document, require_root_owner=False)
+    ctx.snapshot_reader = lambda path: diagnostics.read_snapshot(
+        path, expected_uid=os.getuid(), max_age_seconds=60, now=stamp
+    )
+
+    report = lifecycle.groups_from_snapshot(ctx)
+
+    rows = {row["name"]: row for row in report.data["groups"]}
+    assert rows["AUTO-FOREIGN"]["now"] == "member-1"
+    assert "香港-01" not in str(report.data)

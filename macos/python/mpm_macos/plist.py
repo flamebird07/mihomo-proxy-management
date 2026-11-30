@@ -24,6 +24,11 @@ Two labels exist, with deliberately different rules:
   by a restart policy piling runs on top of each other.  ``StartInterval``
   must be an integer of at least 300 seconds.
 
+``com.mihomo-proxy-management.snapshot`` (the read-only diagnostics snapshot)
+  Same interval rules as the Feishu sync, but a shorter floor (30 s) because
+  the snapshot only reads loopback controller endpoints and ordinary users
+  expect a reasonably fresh ``status``.  No ``RunAtLoad``/``KeepAlive``.
+
 ``WorkingDirectory`` and the runner's ``-d`` argument are mihomo's **home**
 (``Layout.support``), not this project's ``state/`` directory: the provider
 file and the geo databases live below the home, and mihomo rejects a provider
@@ -52,7 +57,7 @@ from xml.sax.saxutils import escape
 from mpm_common.errors import FailClosed
 
 from .context import BINARY_ENV
-from .paths import BOOT_LABEL, FEISHU_SYNC_LABEL, LABEL, NODE_PIPELINE_LABEL
+from .paths import BOOT_LABEL, FEISHU_SYNC_LABEL, LABEL, NODE_PIPELINE_LABEL, SNAPSHOT_LABEL
 
 PLACEHOLDERS = (
     "__LABEL__",
@@ -74,7 +79,7 @@ SHELL_NAMES = {"sh", "bash", "zsh", "dash", "/bin/sh", "/bin/bash", "/bin/zsh", 
 PYTHON_SUFFIXES = ("python3", "python3.11", "python3.12", "python3.13")
 
 #: Labels this project may render and audit.
-ALLOWED_LABELS = (LABEL, BOOT_LABEL, FEISHU_SYNC_LABEL, NODE_PIPELINE_LABEL)
+ALLOWED_LABELS = (LABEL, BOOT_LABEL, FEISHU_SYNC_LABEL, NODE_PIPELINE_LABEL, SNAPSHOT_LABEL)
 
 
 def _values(
@@ -177,7 +182,7 @@ def audit(document: Any, *, label: str = LABEL, home_dir: str | None = None) -> 
     _require(document.get("Label") == label, "Label must be the project label")
     if label == BOOT_LABEL:
         return _audit_boot(document, label=label)
-    if label in (FEISHU_SYNC_LABEL, NODE_PIPELINE_LABEL):
+    if label in (FEISHU_SYNC_LABEL, NODE_PIPELINE_LABEL, SNAPSHOT_LABEL):
         return _audit_interval_job(document, label=label)
     return _audit_core(document, label=label, home_dir=home_dir)
 
@@ -314,6 +319,16 @@ def _audit_boot(document: Any, *, label: str) -> dict[str, Any]:
 _INTERVAL_JOB_ENTRIES = {
     FEISHU_SYNC_LABEL: "mpm_macos.feishu_sync",
     NODE_PIPELINE_LABEL: "mpm_macos.node_pipeline",
+    SNAPSHOT_LABEL: "mpm_macos.snapshot_job",
+}
+
+#: Minimum ``StartInterval`` per interval job.  The Feishu sync and the node
+#: pipeline hammer subscription/Feishu APIs and probe nodes, so they keep the
+#: 300 s floor; the snapshot only reads loopback endpoints and may be fresher.
+_INTERVAL_JOB_FLOORS = {
+    FEISHU_SYNC_LABEL: 300,
+    NODE_PIPELINE_LABEL: 300,
+    SNAPSHOT_LABEL: 30,
 }
 
 
@@ -339,9 +354,10 @@ def _audit_interval_job(document: Any, *, label: str) -> dict[str, Any]:
         "the sync job must not restart (KeepAlive absent or false)",
     )
     interval = document.get("StartInterval")
+    floor = _INTERVAL_JOB_FLOORS[label]
     _require(
-        isinstance(interval, int) and not isinstance(interval, bool) and interval >= 300,
-        "StartInterval must be an integer >= 300",
+        isinstance(interval, int) and not isinstance(interval, bool) and interval >= floor,
+        f"StartInterval must be an integer >= {floor}",
     )
     _require(
         document.get("ProcessType") == "Background",

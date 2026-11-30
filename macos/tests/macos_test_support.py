@@ -207,6 +207,7 @@ CORE_LABEL = "com.mihomo-proxy-management.core"
 BOOT_LABEL = "com.mihomo-proxy-management.boot-switch"
 FEISHU_LABEL = "com.mihomo-proxy-management.feishu-sync"
 NODE_LABEL = "com.mihomo-proxy-management.node-pipeline"
+SNAPSHOT_LABEL = "com.mihomo-proxy-management.snapshot"
 
 
 def _target_label(argv) -> str:
@@ -220,6 +221,8 @@ def _target_label(argv) -> str:
         return FEISHU_LABEL
     if NODE_LABEL in target:
         return NODE_LABEL
+    if SNAPSHOT_LABEL in target:
+        return SNAPSHOT_LABEL
     return CORE_LABEL
 
 
@@ -246,6 +249,8 @@ class LaunchdHarness:
         self.feishu_running = False
         self.node_loaded = False
         self.node_running = False
+        self.snapshot_loaded = False
+        self.snapshot_running = False
         #: per-label ``launchctl disable`` override; the core starts disabled
         #: (install disables it) and the boot entry starts enabled.
         self.disabled_labels: dict[str, bool] = {
@@ -253,6 +258,7 @@ class LaunchdHarness:
             BOOT_LABEL: False,
             FEISHU_LABEL: False,
             NODE_LABEL: False,
+            SNAPSHOT_LABEL: False,
         }
         #: bootstrap/kickstart calls that load the job but leave it stopped,
         #: so ``wait_running`` times out (a start failure without a crash).
@@ -323,6 +329,14 @@ class LaunchdHarness:
     def node_disabled(self, value: bool) -> None:
         self.disabled_labels[NODE_LABEL] = value
 
+    @property
+    def snapshot_disabled(self) -> bool:
+        return self.disabled_labels[SNAPSHOT_LABEL]
+
+    @snapshot_disabled.setter
+    def snapshot_disabled(self, value: bool) -> None:
+        self.disabled_labels[SNAPSHOT_LABEL] = value
+
     def _print(self, argv):
         target = _target_label(argv)
         if target == BOOT_LABEL:
@@ -343,6 +357,11 @@ class LaunchdHarness:
             if not self.node_loaded:
                 return (113, "", f'Could not find service "{NODE_LABEL}"')
             state = "running" if self.node_running else "not running"
+            return (0, f"state = {state}\n\tlast exit code = 0\n", "")
+        if target == SNAPSHOT_LABEL:
+            if not self.snapshot_loaded:
+                return (113, "", f'Could not find service "{SNAPSHOT_LABEL}"')
+            state = "running" if self.snapshot_running else "not running"
             return (0, f"state = {state}\n\tlast exit code = 0\n", "")
         if not self.loaded:
             return (113, "", 'Could not find service "com.mihomo-proxy-management.core"')
@@ -415,6 +434,10 @@ class LaunchdHarness:
         self.feishu_loaded = True
         self.feishu_running = False
 
+    def _start_snapshot(self) -> None:
+        self.snapshot_loaded = True
+        self.snapshot_running = False
+
     def _bootstrap(self, argv):
         target = _target_label(argv)
         if target == BOOT_LABEL:
@@ -426,6 +449,9 @@ class LaunchdHarness:
         if target == NODE_LABEL:
             self.node_loaded = True
             self.node_running = False
+            return (0, "", "")
+        if target == SNAPSHOT_LABEL:
+            self._start_snapshot()
             return (0, "", "")
         self._start()
         return (0, "", "")
@@ -444,6 +470,10 @@ class LaunchdHarness:
             self.node_loaded = False
             self.node_running = False
             return (0, "", "")
+        if target == SNAPSHOT_LABEL:
+            self.snapshot_loaded = False
+            self.snapshot_running = False
+            return (0, "", "")
         self.loaded = False
         self.running = False
         self.pid = None
@@ -456,6 +486,9 @@ class LaunchdHarness:
             return (0, "", "")
         if target == FEISHU_LABEL:
             self._start_feishu()
+            return (0, "", "")
+        if target == SNAPSHOT_LABEL:
+            self._start_snapshot()
             return (0, "", "")
         self._start()
         self.pid = 4243 if self.running else None

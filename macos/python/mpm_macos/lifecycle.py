@@ -64,10 +64,12 @@ from mpm_common.sanitize import HOST, sanitize
 from . import config as config_mod
 from . import conflict as conflict_mod
 from . import context as context_mod
+from . import diagnostics as diagnostics_mod
 from . import feishu_sync as feishu_sync_mod
 from . import node_pipeline as node_pipeline_mod
 from . import plist as plist_mod
 from . import preflight as preflight_mod
+from . import snapshot_job as snapshot_job_mod
 from . import tun_dns as tun_dns_mod
 from .launchdctl import Launchd
 from .locking import FileLock, is_held, read_metadata
@@ -84,6 +86,7 @@ from .paths import (
     FEISHU_SYNC_LABEL,
     LABEL,
     NODE_PIPELINE_LABEL,
+    SNAPSHOT_LABEL,
     XIGUA_IPPOOL_LABEL,
     Layout,
     managed_dirs,
@@ -472,6 +475,9 @@ class Context:
     # Windows, where neither ``geteuid`` nor ``chown`` exists)
     geteuid: Callable[[], int] = _default_geteuid
     chown: Callable[[str, int, int], None] = _default_chown
+    #: non-root diagnostics read this snapshot; tests inject a reader so they
+    #: can state their own uid without weakening ``diagnostics.read_snapshot``
+    snapshot_reader: Callable[[str], dict[str, Any]] | None = None
 
     # ---- helpers -------------------------------------------------------
     def say(self, message: str) -> None:
@@ -551,7 +557,7 @@ def _prepare_dirs(ctx: Context) -> list[str]:
         if not existed:
             created.append(path)
     layout = ctx.layout
-    _own(ctx, layout.support, layout.providers, layout.state_dir, layout.logs)
+    _own(ctx, layout.support, layout.diagnostics_dir, layout.providers, layout.state_dir, layout.logs)
     return created
 
 
@@ -635,6 +641,9 @@ def _install_static(ctx: Context) -> list[str]:
         os.path.join(
             source, "templates", os.path.basename(layout.node_pipeline_plist_template)
         ): layout.node_pipeline_plist_template,
+        os.path.join(
+            source, "templates", os.path.basename(layout.snapshot_plist_template)
+        ): layout.snapshot_plist_template,
         os.path.join(
             source, "templates", os.path.basename(layout.feishu_sync_plist_template)
         ): layout.feishu_sync_plist_template,
@@ -1047,6 +1056,72 @@ def _install_node_pipeline_job(ctx: Context, report: Report) -> None:
         "node-pipeline registered: collect -> probe/gate -> valid-node provider -> "
         f"stable GPT switch every {node_pipeline_mod.pipeline_interval_seconds(ctx.environ)}s "
         "(MPM_NODE_PIPELINE_INTERVAL_SECONDS), first run one interval from now"
+    )
+
+
+def _install_snapshot_plist(ctx: Context) -> bool:
+    """Render the diagnostics snapshot job: same render+audit gate.
+
+    The audit rejects a boot run, a restart policy, a sub-30 s interval and any
+    secret/URL in the document.
+    """
+    layout = ctx.layout
+    target = layout.to_target_path
+    rendered = plist_mod.render_from_file(
+        layout.snapshot_plist_template,
+        label=SNAPSHOT_LABEL,
+        python=target(ctx.python),
+        package_dir=target(layout.share_python),
+        home_dir=target(layout.mihomo_home),
+        config=target(layout.config),
+        binary=target(layout.binary),
+        run_dir=target(layout.run_dir),
+        log_out=target(layout.log_snapshot_out),
+        log_err=target(layout.log_snapshot_err),
+        sync_interval=str(snapshot_job_mod.snapshot_interval_seconds(ctx.environ)),
+    )
+    plist_mod.audit_text(rendered, label=SNAPSHOT_LABEL, home_dir=target(layout.mihomo_home))
+    if is_noop(layout.snapshot_plist, rendered, mode=0o644):
+        return False
+    write_atomic(layout.snapshot_plist, rendered, mode=0o644)
+    return True
+
+
+def _snapshot_launchd(ctx: Context) -> Launchd:
+    """The diagnostics snapshot job (StartInterval-driven, never at boot)."""
+    return Launchd(
+        ctx.executor,
+        plist=ctx.layout.snapshot_plist,
+        label=SNAPSHOT_LABEL,
+        sleeper=ctx.sleeper,
+    )
+
+
+def _install_snapshot_job(ctx: Context, report: Report) -> None:
+    """Register the snapshot job: enable + bootstrap, no hold stamp needed.
+
+    Without ``RunAtLoad`` the bootstrap cannot trigger a collection; the first
+    snapshot appears one interval later.  Until then a non-root ``status``
+    reports "snapshot unavailable" instead of guessing.
+    """
+    job = _snapshot_launchd(ctx)
+    if _install_snapshot_plist(ctx):
+        report.add("snapshot LaunchDaemon plist installed")
+    else:
+        report.add("snapshot LaunchDaemon plist unchanged")
+    if job.state().loaded:
+        job.bootout()
+    job.enable()
+    if job.is_disabled():
+        raise FailClosed(
+            "install finished but the snapshot LaunchDaemon is still disabled; "
+            "non-root diagnostics would never refresh"
+        )
+    job.bootstrap()
+    report.add(
+        "snapshot registered: read-only diagnostics every "
+        f"{snapshot_job_mod.snapshot_interval_seconds(ctx.environ)}s "
+        "(MPM_SNAPSHOT_INTERVAL_SECONDS), first run one interval from now"
     )
 
 
@@ -1510,6 +1585,7 @@ def install(ctx: Context, *, quiet: bool = False, skip_start: bool = False) -> R
     )
     _install_xigua_ippool_job(ctx, report)
     _install_node_pipeline_job(ctx, report)
+    _install_snapshot_job(ctx, report)
 
     if skip_start:
         report.status = "OK"
@@ -2319,6 +2395,23 @@ def _feishu_sync_status(ctx: Context) -> dict[str, Any]:
     }
 
 
+def _snapshot_status(ctx: Context) -> dict[str, Any]:
+    """Launchd state of the diagnostics snapshot job (read-only, never throws)."""
+    try:
+        job = _snapshot_launchd(ctx)
+        state = job.state()
+        disabled = job.is_disabled()
+    except Exception as exc:  # noqa: BLE001 - degraded, not fatal
+        return {"loaded": False, "running": False, "disabled": None, "error": _failure_reason(exc)}
+    return {
+        "loaded": state.loaded,
+        "running": state.running,
+        "disabled": disabled,
+        "last_exit": state.last_exit,
+        "snapshot_present": os.path.isfile(ctx.layout.diagnostics_snapshot),
+    }
+
+
 def status(ctx: Context) -> Report:
     report = Report(command="status")
     layout = ctx.layout
@@ -2338,6 +2431,7 @@ def status(ctx: Context) -> Report:
         "network_proxy": {"matches_saved_state": _proxy_matches(ctx, state)},
         "feishu_sync": _feishu_sync_status(ctx),
         "node_pipeline": _node_pipeline_status(ctx),
+        "diagnostics_snapshot": _snapshot_status(ctx),
     }
 
     client: ControllerClient | None = None
@@ -2499,9 +2593,99 @@ def groups(ctx: Context) -> Report:
     return report
 
 
+# ---- non-root diagnostics (read-only snapshot) ----------------------------
+
+
+def _snapshot_document(ctx: Context) -> dict[str, Any]:
+    """Read the fixed snapshot; the default reader enforces root ownership,
+    0644 mode, regular-file/no-symlink, size, schema version and freshness."""
+    path = ctx.layout.diagnostics_snapshot
+    if ctx.snapshot_reader is not None:
+        return ctx.snapshot_reader(path)
+    return diagnostics_mod.read_snapshot(
+        path,
+        max_age_seconds=diagnostics_mod.freshness_limit(ctx.environ),
+    )
+
+
+def _snapshot_warnings(document: dict[str, Any]) -> list[str]:
+    return [
+        diagnostics_mod.REASON_MESSAGES.get(code, diagnostics_mod.REASON_INTERNAL)
+        for code in document["health"]["reasons"]
+    ]
+
+
+def status_from_snapshot(ctx: Context) -> Report:
+    """``status`` for a non-root caller: whitelisted snapshot fields only."""
+    report = Report(command="status")
+    document = _snapshot_document(ctx)
+    report.data = {"source": "snapshot", "snapshot_path": ctx.layout.diagnostics_snapshot}
+    report.data.update(document)
+    report.data["schema_version"] = report.data.pop("version")
+    report.data["version"] = document["controller"]["version"]
+    report.status = document["health"]["state"]
+    report.add(
+        "diagnostics source: root snapshot (read-only; no secret, controller or "
+        "liveness probe was touched)"
+    )
+    for message in _snapshot_warnings(document):
+        report.warn(message)
+    return report
+
+
+def health_from_snapshot(ctx: Context) -> Report:
+    """``health`` for a non-root caller: the last snapshot's health verdict."""
+    report = Report(command="health")
+    document = _snapshot_document(ctx)
+    report.data = {
+        "source": "snapshot",
+        "snapshot_path": ctx.layout.diagnostics_snapshot,
+        "mode": document["mode"],
+        "health": document["health"],
+        "controller": document["controller"],
+        "endpoint_health": document["endpoint_health"],
+        "providers": document["providers"],
+        "rules": document["rules"],
+        "collected_at": document["collected_at"],
+    }
+    report.status = document["health"]["state"]
+    for message in _snapshot_warnings(document):
+        report.warn(message)
+    return report
+
+
+def _snapshot_group_line(row: dict[str, Any]) -> str:
+    parts = [str(row["name"]), str(row["type"] or "?")]
+    if row["matched"] is not None:
+        parts.append("matched=" + str(row["matched"]))
+    if row["now"] is not None:
+        parts.append("now=" + str(row["now"]))
+    if row["alive"] is not None:
+        parts.append("alive=" + ("yes" if row["alive"] else "no"))
+    return "  ".join(parts)
+
+
+def groups_from_snapshot(ctx: Context) -> Report:
+    """``groups`` for a non-root caller: match counts and anonymous selection."""
+    report = Report(command="groups")
+    document = _snapshot_document(ctx)
+    report.data = {
+        "source": "snapshot",
+        "snapshot_path": ctx.layout.diagnostics_snapshot,
+        "collected_at": document["collected_at"],
+        "provider_nodes": sum(row["total"] for row in document["providers"]),
+        "groups": document["groups"],
+        "rules": document["rules"],
+    }
+    for row in document["groups"]:
+        report.add(_snapshot_group_line(row))
+    report.status = "OK"
+    for message in _snapshot_warnings(document):
+        report.warn(message)
+    return report
+
+
 # ---- update-sources -------------------------------------------------------
-
-
 #: Exit codes of ``convert_sub.py`` in multi-source mode (see its docs):
 #: 0 all sources fetched, 5 partial success with atomic output, 1 empty pool.
 CONVERT_PARTIAL_EXIT = 5
@@ -2637,6 +2821,13 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
     except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
         report.warn("node-pipeline shutdown failed: " + _failure_reason(exc))
 
+    snapshot = _snapshot_launchd(ctx)
+    try:
+        snapshot.bootout()
+        snapshot.disable()
+    except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
+        report.warn("snapshot shutdown failed: " + _failure_reason(exc))
+
     removed: list[str] = []
 
     def discard(path: str) -> None:
@@ -2650,6 +2841,7 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
     discard(layout.feishu_sync_plist)
     discard(layout.xigua_ippool_plist)
     discard(layout.node_pipeline_plist)
+    discard(layout.snapshot_plist)
     discard(layout.cli_entry)
     discard(layout.switch_entry)
     discard(layout.libexec)
