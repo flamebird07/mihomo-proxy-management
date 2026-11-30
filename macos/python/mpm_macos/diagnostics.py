@@ -440,7 +440,7 @@ def _filtered_members(names: list[str], pattern: str) -> list[str]:
 
 
 def _group_rows(
-    specs: list[dict[str, Any]], names: list[str], proxies: dict[str, Any], *, now: int
+    specs: list[dict[str, Any]], names: list[str], proxies: dict[str, Any], *, now: float
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for spec in specs:
@@ -471,11 +471,17 @@ def _group_rows(
             selected = item.get("now")
             if isinstance(selected, str) and selected in members:
                 row["now"] = f"member-{members.index(selected) + 1}"
-            stamp = _group_evidence(item, now=now, endpoint=spec.get("url"))
+            # The active group's own history is not evidence for its selected
+            # provider member. Bind liveness to that member and this group's URL.
+            selected_item = proxies.get(selected) if isinstance(selected, str) else None
+            stamp = (
+                _group_evidence(selected_item, now=now, endpoint=spec.get("url"))
+                if isinstance(selected_item, dict) else None
+            )
             if stamp is not None and stamp <= now:
                 # A future stamp is not current evidence; ``_probe_stamp``
                 # already drops it, and the age is never clamped to 0.
-                row["probed_age"] = int(now - stamp)
+                row["probed_age"] = now - stamp
             # ``alive`` must be a real JSON boolean *and* be backed by a recent
             # probe.  A string "false", a bare 1, or an alive flag with no
             # history is not evidence and is published as unknown, which
@@ -721,7 +727,9 @@ def validate_document(document: Any) -> None:
         if row["alive"] is not None:
             _bool(row["alive"], f"groups[{index}].alive")
         if row["probed_age"] is not None:
-            _int(row["probed_age"], f"groups[{index}].probed_age", minimum=0, maximum=_MAX_COUNT)
+            age = row["probed_age"]
+            if isinstance(age, bool) or not isinstance(age, (int, float)) or not 0 <= age <= _MAX_COUNT:
+                raise FailClosed("diagnostics snapshot has an invalid probe age")
 
     rules = _mapping(document["rules"], "rules")
     _keys(rules, _RULES_KEYS, "rules")

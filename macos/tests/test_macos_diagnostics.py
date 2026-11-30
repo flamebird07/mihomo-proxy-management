@@ -51,6 +51,12 @@ class _NowController(FakeController):
         payload = super().proxies()
         payload["proxies"]["AUTO-FOREIGN"]["now"] = self.selected
         payload["proxies"]["GPT"]["now"] = self.selected
+        payload["proxies"][self.selected] = payload["proxies"]["node-0"]
+        selected = payload["proxies"][self.selected]
+        selected.setdefault("extra", {})["https://chatgpt.com/cdn-cgi/trace"] = {
+            "history": [{**entry, "url": "https://chatgpt.com/cdn-cgi/trace"}
+                        for entry in selected.get("history", [])]
+        }
         return payload
 
 
@@ -367,6 +373,32 @@ def test_probe_timestamp_keeps_fractional_future_and_latest_endpoint_result():
     ], now=1000.0, endpoint=endpoint) is None
 
 
+def test_group_probe_evidence_is_bound_to_selected_member_and_endpoint():
+    endpoint = "https://probe.example/"
+    spec = [{"name": "AUTO-FOREIGN", "type": "url-test", "uses_provider": True,
+             "filter": None, "proxies": ["REJECT"], "url": endpoint}]
+    base = {"AUTO-FOREIGN": {"now": "node-a", "alive": True,
+                              "history": [{"time": _iso(990), "delay": 1, "url": endpoint}]},
+            "node-a": {"alive": True, "history": [{"time": _iso(990), "delay": 2, "url": endpoint}]}}
+    assert diagnostics._group_rows(spec, ["node-a"], base, now=1000.0)[0]["probed_age"] == 10.0
+
+    # Other endpoint's success cannot replace the configured endpoint.
+    other_endpoint = {**base, "node-a": {"history": [
+        {"time": _iso(999), "delay": 2, "url": "https://other.example/"}]}}
+    assert diagnostics._group_rows(spec, ["node-a"], other_endpoint, now=1000.0)[0]["alive"] is None
+
+    # The latest result at the right endpoint wins; older success cannot mask failure.
+    latest_failure = {**base, "node-a": {"history": [
+        {"time": _iso(990), "delay": 2, "url": endpoint},
+        {"time": _iso(999), "delay": 0, "url": endpoint}]}}
+    assert diagnostics._group_rows(spec, ["node-a"], latest_failure, now=1000.0)[0]["alive"] is None
+
+    # Subsecond future evidence must not be rounded down to the current second.
+    future = {**base, "node-a": {"history": [
+        {"time": "1970-01-01T00:16:40.500Z", "delay": 2, "url": endpoint}]}}
+    assert diagnostics._group_rows(spec, ["node-a"], future, now=1000.0)[0]["alive"] is None
+
+
 def test_future_probe_is_not_liveness_evidence(tmp_path):
     """A probe after ``now`` is skew/forgery, not 0-second evidence (P1-4)."""
     ctx = _setup(tmp_path, controller=_NowController(probe_time=STAMP + 600))
@@ -393,13 +425,14 @@ def test_failed_probe_is_not_liveness_evidence(tmp_path):
     assert row["alive"] is None
 
 
-def test_other_member_probe_is_not_group_evidence(tmp_path):
-    """A member's recent success must not stand in for the group's own failed
-    active probe (same-member, same-endpoint evidence only)."""
+def test_group_history_does_not_replace_selected_member_history(tmp_path):
+    """A group's history cannot replace the selected member's history."""
 
     class _Mixed(_NowController):
         def proxies(self, **_kwargs):
             payload = super().proxies()
+            payload["proxies"]["美国-01"]["history"] = []
+            payload["proxies"]["美国-01"]["extra"] = {}
             payload["proxies"]["AUTO-FOREIGN"]["history"] = [
                 {"time": _iso(STAMP - 30), "delay": 0,
                  "url": "https://www.gstatic.com/generate_204"}
@@ -409,7 +442,7 @@ def test_other_member_probe_is_not_group_evidence(tmp_path):
     ctx = _setup(tmp_path, controller=_Mixed(probe_time=STAMP - 30))
     document = _collect(ctx)
     row = _group(document, "AUTO-FOREIGN")
-    assert row["probed_age"] is None, "member probes are not the group's evidence"
+    assert row["probed_age"] is None, "group probes are not the selected member's evidence"
     assert row["alive"] is None
     assert diagnostics.REASON_LIVENESS_MISSING in document["health"]["reasons"]
 
