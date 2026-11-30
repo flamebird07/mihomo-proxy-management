@@ -177,14 +177,16 @@ class TemplateStructureTests(unittest.TestCase):
     CURSOR_PROBES = {
         "CURSOR": ("https://cursor.com/", 200, 120),
         "CURSOR-AGENTN": ("https://agentn.global.api5.cursor.sh/", 200, 60),
-        "CURSOR-API5": ("https://agentn.global.api5.cursor.sh/", 200, 60),
+        "CURSOR-API5": ("https://agentn.global.api5.cursor.sh/?mpm=api5", 200, 60),
     }
 
     def test_cursor_groups_are_per_node_endpoint_orchestrated(self):
         for name, (url, status, interval) in self.CURSOR_PROBES.items():
             group = self.groups[name]
             self.assertEqual(group["type"], "fallback", name)
-            self.assertNotIn("proxies", group, "%s must use individual provider nodes" % name)
+            # REJECT leads the member list so an all-dead pool cannot fall back
+            # to the first (dead) node; live provider nodes still win normally.
+            self.assertEqual(group.get("proxies"), ["REJECT"], name)
             self.assertEqual(group.get("use"), ["subscription"], name)
             self.assertEqual(str(group.get("filter")), CURSOR_ORDER_FILTER, name)
             self.assertEqual(group.get("empty-fallback"), "REJECT", name)
@@ -208,13 +210,19 @@ class TemplateStructureTests(unittest.TestCase):
     def test_cursor_probe_urls_are_official_and_token_free(self):
         for name in self.CURSOR_PROBES:
             url = str(self.groups[name].get("url") or "")
-            host = re.match(r"https://([^/?#]+)(/[^\?]*)?$", url)
+            host = re.match(r"https://([^/?#]+)(/[^\s]*)?$", url)
             self.assertIsNotNone(host, "%s probe url must be a plain official path: %r" % (name, url))
             self.assertIn(
                 host.group(1),
                 ("cursor.com", "agentn.global.api5.cursor.sh"),
                 "%s probe url must use an official measured domain: %r" % (name, url),
             )
+        # API5 must not share the AGENTN probe cache: an independent query
+        # makes it a distinct URLTest key, so the two groups probe separately.
+        agentn = self.groups["CURSOR-AGENTN"]["url"]
+        api5 = self.groups["CURSOR-API5"]["url"]
+        self.assertNotEqual(api5, agentn)
+        self.assertIn("mpm=api5", api5)
 
     def test_cursor_legacy_region_subgroups_are_gone(self):
         self.assertNotIn("CURSOR-US", self.groups)

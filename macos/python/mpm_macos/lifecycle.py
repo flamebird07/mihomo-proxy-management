@@ -478,6 +478,9 @@ class Context:
     #: non-root diagnostics read this snapshot; tests inject a reader so they
     #: can state their own uid without weakening ``diagnostics.read_snapshot``
     snapshot_reader: Callable[[str], dict[str, Any]] | None = None
+    #: kernel capability gate; ``None`` runs the real ``mihomo -v`` check.
+    #: Tests inject a no-op only where they already fake the whole executor.
+    kernel_checker: Callable[[str], None] | None = None
 
     # ---- helpers -------------------------------------------------------
     def say(self, message: str) -> None:
@@ -817,8 +820,13 @@ def configure(
     # there is nothing the runner could execute, and an install-source
     # override must not be validated in its place (install re-runs configure
     # after the copy, when the installed path exists).
-    if not context_mod.resolve_runtime_binary(layout):
+    binary = context_mod.resolve_runtime_binary(layout)
+    if not binary:
         raise FailClosed(preflight_mod.MIHOMO_MISSING_REASON)
+    if ctx.kernel_checker is not None:
+        ctx.kernel_checker(binary)
+    else:
+        config_mod.require_kernel_capability(binary, ctx.executor)
     if secrets is None:
         secrets = ctx.secrets()
     state = load_state(layout) or DeploymentState()

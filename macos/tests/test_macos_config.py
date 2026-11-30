@@ -166,7 +166,7 @@ def test_template_filters_match_the_policy_constants():
 def test_template_has_no_inline_nodes():
     document = yaml.safe_load(_template())
     assert "proxies" not in document
-    valid = {group["name"] for group in document["proxy-groups"]} | {"DIRECT"}
+    valid = {group["name"] for group in document["proxy-groups"]} | {"DIRECT", "REJECT"}
     for group in document["proxy-groups"]:
         for member in group.get("proxies") or []:
             assert member in valid, f"group {group['name']} references unknown {member}"
@@ -271,8 +271,9 @@ def test_provider_interval_seconds_minimum_3600():
     document = yaml.safe_load(_render("tun"))
     provider = document["proxy-providers"]["subscription"]
     assert provider["interval"] == 3600
-    assert provider["health-check"]["interval"] == 300
-    assert provider["health-check"]["lazy"] is True
+    assert provider["health-check"]["interval"] == 60
+    assert provider["health-check"]["timeout"] == 8000
+    assert provider["health-check"]["lazy"] is False
     assert provider["path"], "the provider path must stay (offline cache fallback)"
 
     provider["interval"] = 60
@@ -377,7 +378,7 @@ def test_cursor_groups_are_per_node_endpoint_orchestrated():
     for name, (url, status, interval) in config.CURSOR_PROBES.items():
         group = groups[name]
         assert group["type"] == "fallback"
-        assert "proxies" not in group
+        assert group["proxies"] == ["REJECT"], "all-dead pool must fall back to REJECT"
         assert group["use"] == ["subscription"]
         assert group["filter"] == policy.CURSOR_ORDER_FILTER
         assert group["empty-fallback"] == "REJECT"
@@ -385,6 +386,10 @@ def test_cursor_groups_are_per_node_endpoint_orchestrated():
         assert group["timeout"] == 8000
         assert group["lazy"] is False
         assert group["max-failed-times"] == 3
+    assert (
+        config.CURSOR_PROBES["CURSOR-API5"][0]
+        != config.CURSOR_PROBES["CURSOR-AGENTN"][0]
+    ), "API5 must not share AGENTN's cached probe URL"
 
     rules = document["rules"]
     for rule in config.CURSOR_EXACT_RULES:
@@ -599,4 +604,102 @@ def test_fake_ip_range_avoids_198_18():
     document["dns"]["fake-ip-range"] = "198.18.0.1/16"
     broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
     with pytest.raises(config.RenderError):
+        config.audit(broken, mode="tun")
+
+
+# ---- P0: all-dead / empty pool capability --------------------------------
+
+
+def test_kernel_capability_gate_blocks_old_and_unparseable_kernels():
+    executor = FakeExecutor()
+    executor.set(
+        "/usr/local/bin/mihomo -v",
+        (0, "Mihomo Meta v1.19.31 darwin arm64 with go1.26\n", ""),
+    )
+    with pytest.raises(config.RenderError, match="lacks the required"):
+        config.require_kernel_capability("/usr/local/bin/mihomo", executor)
+
+    executor.set(
+        "/usr/local/bin/mihomo -v",
+        (0, "Mihomo Meta v1.19.34 darwin arm64 with go1.26\n", ""),
+    )
+    assert config.require_kernel_capability("/usr/local/bin/mihomo", executor) == (1, 19, 34)
+
+    executor.set("/usr/local/bin/mihomo -v", (0, "no version here\n", ""))
+    with pytest.raises(config.RenderError, match="unrecognised"):
+        config.require_kernel_capability("/usr/local/bin/mihomo", executor)
+
+    executor.set("/usr/local/bin/mihomo -v", (127, "", "not found"))
+    with pytest.raises(config.RenderError, match="cannot determine"):
+        config.require_kernel_capability("/usr/local/bin/mihomo", executor)
+
+
+def test_audit_requires_leading_reject_for_cursor_groups():
+    document = yaml.safe_load(_render("tun"))
+    cursor = next(g for g in document["proxy-groups"] if g["name"] == "CURSOR")
+    cursor["proxies"] = []  # all-dead would fall back to the first provider node
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="must begin with REJECT"):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    cursor = next(g for g in document["proxy-groups"] if g["name"] == "CURSOR")
+    cursor["proxies"] = ["DIRECT", "REJECT"]
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError):
+        config.audit(broken, mode="tun")
+
+
+def test_audit_rejects_include_all_proxies():
+    document = yaml.safe_load(_render("tun"))
+    auto = next(g for g in document["proxy-groups"] if g["name"] == "AUTO-FOREIGN")
+    auto["include-all-proxies"] = True
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="include-all-proxies"):
+        config.audit(broken, mode="tun")
+
+
+def test_audit_requires_the_domestic_direct_rules():
+    document = yaml.safe_load(_render("tun"))
+    document["rules"] = [r for r in document["rules"] if r != "GEOSITE,cn,DIRECT"]
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="GEOSITE,cn,DIRECT"):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    document["rules"] = [
+        "GEOIP,cn,PROXY,no-resolve" if r == "GEOIP,cn,DIRECT,no-resolve" else r
+        for r in document["rules"]
+    ]
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError):
+        config.audit(broken, mode="tun")
+
+
+def test_audit_rejects_a_shadowing_direct_rule():
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].insert(1, "DOMAIN,api5.cursor.sh,DIRECT")
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    cn_index = document["rules"].index("GEOSITE,cn,DIRECT")
+    document["rules"].insert(cn_index, "DOMAIN-SUFFIX,cn,PROXY")
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="shadowed"):
+        config.audit(broken, mode="tun")
+
+
+def test_audit_rejects_provider_probe_drift():
+    document = yaml.safe_load(_render("tun"))
+    document["proxy-providers"]["subscription"]["health-check"]["lazy"] = True
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="lazy"):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    document["proxy-providers"]["subscription"]["health-check"]["timeout"] = 5000
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="timeout"):
         config.audit(broken, mode="tun")

@@ -102,7 +102,9 @@ GROKBOT_PROBES = {
 CURSOR_PROBES = {
     "CURSOR": ("https://cursor.com/", 200, 120),
     "CURSOR-AGENTN": ("https://agentn.global.api5.cursor.sh/", 200, 60),
-    "CURSOR-API5": ("https://agentn.global.api5.cursor.sh/", 200, 60),
+    # A distinct URL keeps the two 60 s probe caches independent: reusing the
+    # agentn URL made CURSOR-API5 share (and mask) AGENTN's test state.
+    "CURSOR-API5": ("https://agentn.global.api5.cursor.sh/?mpm=api5", 200, 60),
 }
 CURSOR_EXACT_RULES = (
     "DOMAIN,agentn.global.api5.cursor.sh,CURSOR-AGENTN",
@@ -113,7 +115,26 @@ CURSOR_EXACT_RULES = (
 #: minutes and one hour is the floor (a 60-second refresh hammered the
 #: subscription endpoint and could leave the provider empty).
 PROVIDER_MIN_INTERVAL = 3600
-PROVIDER_HEALTHCHECK_INTERVAL = 300
+#: The provider health-check must not undercut the per-group contract
+#: (60 s/120 s cycles, 8 s timeout).  The old 300 s/5 s lazy check meant a
+#: group could be scheduled by a slower provider tick and a slow probe was cut
+#: at 5 s before the 8 s group budget expired.
+PROVIDER_HEALTHCHECK_INTERVAL = 60
+PROVIDER_HEALTHCHECK_TIMEOUT = 8000
+PROVIDER_HEALTHCHECK_LAZY = False
+
+#: Fail-closed groups put the built-in REJECT outbound first.  mihomo's
+#: fallback/url-test picks the first *alive* member and falls back to
+#: ``proxies[0]`` when every member is dead, so a leading REJECT (itself never
+#: alive) turns an all-dead pool into REJECT instead of silently dialing a dead
+#: node.  Verified against the isolated v1.19.34 kernel.
+FAIL_CLOSED_MEMBER = "REJECT"
+
+#: Kernel floor for the empty-fallback / REJECT-first semantics above.  Older
+#: builds returned COMPATIBLE for an empty provider pool; such a kernel must
+#: never be deployed.
+MIN_SUPPORTED_MIHOMO = (1, 19, 32)
+_KERNEL_VERSION_RE = re.compile(r"\bv(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
 
 #: mihomo's own fake-ip range.  198.18.0.0/16 belongs to Nextin's
 #: NetworkExtension (utun 198.18.0.1); overlapping it split DNS and routes.
@@ -221,8 +242,8 @@ def render(
             "enable": True,
             "url": US_FAST_URL,
             "interval": PROVIDER_HEALTHCHECK_INTERVAL,
-            "timeout": 5000,
-            "lazy": True,
+            "timeout": PROVIDER_HEALTHCHECK_TIMEOUT,
+            "lazy": PROVIDER_HEALTHCHECK_LAZY,
         }
     )
 
@@ -267,8 +288,8 @@ def render(
                 "enable": True,
                 "url": US_FAST_URL,
                 "interval": PROVIDER_HEALTHCHECK_INTERVAL,
-                "timeout": 5000,
-                "lazy": True,
+                "timeout": PROVIDER_HEALTHCHECK_TIMEOUT,
+                "lazy": PROVIDER_HEALTHCHECK_LAZY,
             },
         }
     _apply_proxy_groups(document, valid_nodes=valid_nodes)
@@ -446,6 +467,13 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
         },
     )
 
+    # Fail closed on an all-dead provider pool: mihomo returns ``proxies[0]``
+    # when no member is alive, so an explicit leading REJECT is the only member
+    # order that turns "all dead" into REJECT instead of a dead dial.
+    for group in groups:
+        if isinstance(group, dict) and group.get("name") in CURSOR_PROBES:
+            group["proxies"] = [FAIL_CLOSED_MEMBER]
+
 
 def _apply_rules(document: dict[str, Any]) -> None:
     """Apply the macOS GPT route and the documented US route for Muse."""
@@ -499,6 +527,47 @@ def _in_cidr(value: str, cidr: str) -> bool:
     except ValueError:
         return False
     return network.overlaps(other)
+
+
+def _first_domain_rule(rules: list[str], host: str) -> tuple[int, str] | None:
+    """First rule that matches ``host`` by domain semantics (GEOSITE ignored)."""
+    host = host.lower()
+    for index, rule in enumerate(rules):
+        parts = [part.strip() for part in rule.split(",")]
+        head = parts[0].upper()
+        if head == "MATCH":
+            return index, rule
+        if len(parts) < 3:
+            continue
+        value = parts[1].lower()
+        if head == "DOMAIN" and host == value:
+            return index, rule
+        if head == "DOMAIN-SUFFIX" and (host == value or host.endswith("." + value)):
+            return index, rule
+        if head == "DOMAIN-KEYWORD" and value in host:
+            return index, rule
+    return None
+
+
+#: Hosts whose first actual match is asserted (a shadowing rule is a policy bug).
+_FIRST_MATCH_EXPECTATIONS = {
+    "ark.cn-beijing.volces.com": ARK_RULE,
+    "superboss.cc": SUPERBOSS_RULE,
+    "app.superboss.cc": SUPERBOSS_RULE,
+    "jinritemai.com": JINRITEMAI_RULE,
+    "fxg.jinritemai.com": JINRITEMAI_RULE,
+    "agentn.global.api5.cursor.sh": CURSOR_EXACT_RULES[0],
+    "api5.cursor.sh": CURSOR_EXACT_RULES[1],
+}
+
+#: Cursor hosts must never be answered by a DIRECT rule.
+_CURSOR_SAMPLE_HOSTS = (
+    "cursor.com",
+    "api2.cursor.sh",
+    "api5.cursor.sh",
+    "agentn.global.api5.cursor.sh",
+    "cursorapi.com",
+)
 
 
 def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool = False) -> None:
@@ -575,11 +644,70 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         "Muse routing must precede the default route",
     )
 
+    # ---- first-match semantics -----------------------------------------
+    # Rules are evaluated top-down; audit the first *actual* match for the
+    # domains that carry policy guarantees instead of only checking that the
+    # rules exist somewhere.
+    default_rules = [index for index, rule in enumerate(rules) if rule.startswith("MATCH,")]
+    require(
+        len(default_rules) == 1 and default_rules[0] == len(rules) - 1,
+        "there must be exactly one MATCH rule and it must be last",
+    )
+    for host, expected in _FIRST_MATCH_EXPECTATIONS.items():
+        found = _first_domain_rule(rules, host)
+        require(
+            found is not None and found[1] == expected,
+            f"first match for {host} must be {expected}",
+        )
+    for host in _CURSOR_SAMPLE_HOSTS:
+        found = _first_domain_rule(rules, host)
+        require(found is not None, f"{host} must match a rule")
+        require(
+            not found[1].rsplit(",", 1)[-1].strip().upper() == "DIRECT",
+            f"{host} must never be answered by DIRECT",
+        )
+    for host in ("www.baidu.com", "example.cn", "www.qq.com"):
+        found = _first_domain_rule(rules, host)
+        require(
+            found is None or found[1].startswith("MATCH,"),
+            f"domestic host {host} is shadowed by {found[1] if found else '?'}",
+        )
+    require("GEOSITE,cn,DIRECT" in rules, "missing domestic GEOSITE,cn,DIRECT rule")
+    require(
+        "GEOIP,cn,DIRECT,no-resolve" in rules,
+        "missing domestic GEOIP,cn,DIRECT,no-resolve rule",
+    )
+    require(
+        rules.index("GEOSITE,cn,DIRECT") < len(rules) - 1,
+        "GEOSITE,cn,DIRECT must be a matching rule, not the default route",
+    )
+
     provider = (document.get("proxy-providers") or {}).get(PROVIDER_NAME)
     require(isinstance(provider, dict), f"missing proxy provider '{PROVIDER_NAME}'")
     require(bool(provider.get("path")), "provider path must be kept (offline cache fallback)")
     groups = _groups(document)
     provider_group_sources = [PROVIDER_NAME]
+
+    # ---- group member sources ------------------------------------------
+    known_providers = {PROVIDER_NAME, VALID_PROVIDER_NAME, "source1-local"}
+    known_members = set(groups) | {"DIRECT", FAIL_CLOSED_MEMBER}
+    for name, group in groups.items():
+        require(
+            not group.get("include-all-proxies"),
+            f"{name} must not include every provider node (include-all-proxies)",
+        )
+        members = group.get("proxies") or []
+        require(isinstance(members, list), f"{name} proxies must be a list")
+        for member in members:
+            require(
+                isinstance(member, str) and member in known_members,
+                f"{name} references an unknown member {member!r}",
+            )
+        for provider_name in group.get("use") or []:
+            require(
+                provider_name in known_providers,
+                f"{name} draws from an unknown provider {provider_name!r}",
+            )
     supplement = document["proxy-providers"].get("source1-local")
     if supplement is not None:
         require(isinstance(supplement, dict), "source 1 supplement must be a mapping")
@@ -607,7 +735,14 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         health_check.get("interval") == PROVIDER_HEALTHCHECK_INTERVAL,
         f"provider health-check interval must be {PROVIDER_HEALTHCHECK_INTERVAL}",
     )
-    require(health_check.get("lazy") is True, "provider health-check must be lazy")
+    require(
+        health_check.get("timeout") == PROVIDER_HEALTHCHECK_TIMEOUT,
+        f"provider health-check timeout must be {PROVIDER_HEALTHCHECK_TIMEOUT}",
+    )
+    require(
+        health_check.get("lazy") is PROVIDER_HEALTHCHECK_LAZY,
+        "provider health-check must not be lazy (lazy defers the 60 s contract)",
+    )
 
     require(
         profile.get("store-selected") is False,
@@ -622,8 +757,12 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         group = groups.get(name)
         require(isinstance(group, dict), f"missing proxy group {name}")
         require(group.get("type") == "fallback", f"{name} must be a fallback group")
-        require("proxies" not in group, f"{name} must use individual provider nodes")
+        require(
+            group.get("proxies") == [FAIL_CLOSED_MEMBER],
+            f"{name} must begin with {FAIL_CLOSED_MEMBER} (all-dead pool must reject)",
+        )
         require("DIRECT" not in (group.get("proxies") or []), f"{name} must never contain DIRECT")
+        require("DIRECT" not in (group.get("use") or []), f"{name} must never draw from DIRECT")
         require(group.get("use") == cursor_sources, f"{name} provider list changed")
         require(
             group.get("filter") == policy.CURSOR_ORDER_FILTER,
@@ -915,6 +1054,41 @@ def ensure_geodata(text: str, home_dir: str) -> None:
     )
 
 
+def parse_kernel_version(text: str) -> tuple[int, int, int] | None:
+    """``Mihomo Meta v1.19.34 ...`` -> ``(1, 19, 34)``; ``None`` otherwise."""
+    match = _KERNEL_VERSION_RE.search(text or "")
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def require_kernel_capability(binary: str, executor: Executor) -> tuple[int, int, int]:
+    """Refuse deployment on kernels without the fail-closed group contract.
+
+    The contract this project relies on: ``empty-fallback: REJECT`` for an
+    empty provider pool and ``proxies[0]`` fallback for an all-dead pool.  Older
+    builds returned COMPATIBLE for the empty pool; the REJECT-first member
+    ordering was verified on the pinned v1.19.34 kernel.  A single ``-v`` query
+    is used - no network, no config execution.
+    """
+    result = executor.run([binary, "-v"], timeout=10)
+    if not result.ok:
+        raise RenderError(
+            f"cannot determine mihomo version (exit={result.returncode}); refusing to deploy"
+        )
+    version = parse_kernel_version(result.stdout + "\n" + result.stderr)
+    if version is None:
+        raise RenderError("unrecognised mihomo version output; refusing to deploy")
+    if version < MIN_SUPPORTED_MIHOMO:
+        required = ".".join(str(part) for part in MIN_SUPPORTED_MIHOMO)
+        found = ".".join(str(part) for part in version)
+        raise RenderError(
+            f"mihomo {found} lacks the required empty/all-dead REJECT capability "
+            f"(need >= {required}); refusing to deploy"
+        )
+    return version
+
+
 def validate(binary: str, config_path: str, home_dir: str, executor: Executor) -> None:
     """Static ``mihomo -t`` validation; a failure never replaces the live config."""
     result = executor.run([binary, "-t", "-f", config_path, "-d", home_dir])
@@ -933,6 +1107,7 @@ __all__ = [
     "CURSOR_RULES",
     "DNS_PORT",
     "FAKE_IP_RANGE",
+    "FAIL_CLOSED_MEMBER",
     "GEODATA_FILES",
     "GLOBAL_MEMBERS",
     "GPT_MEMBERS",
@@ -942,8 +1117,11 @@ __all__ = [
     "GROKBOT_URL",
     "JINRITEMAI_RULE",
     "MIXED_PORT",
+    "MIN_SUPPORTED_MIHOMO",
     "MODES",
     "PROVIDER_HEALTHCHECK_INTERVAL",
+    "PROVIDER_HEALTHCHECK_LAZY",
+    "PROVIDER_HEALTHCHECK_TIMEOUT",
     "PROVIDER_MIN_INTERVAL",
     "PROVIDER_NAME",
     "PROXY_MEMBERS",
@@ -964,7 +1142,9 @@ __all__ = [
     "load_template",
     "provider_interval_seconds",
     "provider_node_names",
+    "parse_kernel_version",
     "render",
+    "require_kernel_capability",
     "required_geodata",
     "validate",
 ]

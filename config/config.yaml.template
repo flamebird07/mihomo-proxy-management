@@ -87,8 +87,9 @@ proxy-providers:
     health-check:
       enable: true
       url: https://www.gstatic.com/generate_204
-      interval: 300
-      timeout: 5000
+      interval: 60
+      timeout: 8000
+      lazy: false
 
 # =====================================================================
 # Proxy groups
@@ -122,14 +123,19 @@ proxy-groups:
   #   https://cursor.com/                     -> 200（无跳转）
   #   https://agentn.global.api5.cursor.sh/   -> 200（"Welcome to Cursor."）
   #   https://api5.cursor.sh/                 -> NXDOMAIN（AWS 权威 DNS），
-  #     无法作为探针，CURSOR-API5 复用同服务已测活的 agentn 端点；
+  #     无法作为探针；CURSOR-API5 复用同服务已测活的 agentn 端点（带独立
+  #     query，避免与 AGENTN 共享同一 URL 的测试缓存）；
   #     也因此不加 DOMAIN-SUFFIX,api5.cursor.sh（其他 api5 子域未测活）。
+  # 首位 REJECT：内核在全员死亡时回退 proxies[0]，REJECT 自身永不存活，
+  # 因此“全死”得到 REJECT 而不是静默拨号到死节点；有空节点时会跳过它。
   # 空池 empty-fallback: REJECT——CURSOR 链路绝不允许静默降级成直连。
   - &cursor-fallback
     name: CURSOR
     type: fallback
     use:
       - subscription
+    proxies:
+      - REJECT
     filter: '(?i)美国|美國|\bUS\b|USA|United States|🇺🇸`(?i)日本|\bJP\b|Japan|🇯🇵`.*'
     empty-fallback: REJECT
     url: https://cursor.com/
@@ -146,7 +152,7 @@ proxy-groups:
 
   - <<: *cursor-fallback
     name: CURSOR-API5
-    url: https://agentn.global.api5.cursor.sh/
+    url: https://agentn.global.api5.cursor.sh/?mpm=api5
     interval: 60
 
   # ---- CODEBUDDY: DIRECT 首位，其后 香港→台湾→新加坡→日本 ----

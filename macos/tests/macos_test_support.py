@@ -643,6 +643,9 @@ def make_context(root, *, environ=None, **overrides) -> lifecycle.Context:
         "sleeper": clock.sleep,
         "clock": clock,
         "validator": lambda _text: None,
+        # The kernel capability gate runs `mihomo -v`; host-free tests inject a
+        # pass and cover the gate itself in test_macos_config.
+        "kernel_checker": lambda _binary: None,
         "tun_observer": lambda: lifecycle.TunObservation(("en0",), "en0"),
         "conflict_detector": lambda: ConflictReport(ok=True),
     }
