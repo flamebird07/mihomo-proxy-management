@@ -111,6 +111,26 @@ CURSOR_EXACT_RULES = (
     "DOMAIN,api5.cursor.sh,CURSOR-API5",
 )
 
+#: One dedicated provider per CURSOR endpoint.  mihomo runs exactly one health
+#: check ticker per provider, with that provider's url/interval/timeout; a
+#: group-level url only *registers* itself on a provider ticker (the provider's
+#: cadence and timeout still govern), and a group url equal to the provider's is
+#: ignored outright.  Per-endpoint 120 s/60 s/60 s cycles and the 8 s probe
+#: timeout therefore need three provider objects, each parsing the same
+#: subscription with the same ordered filter.  The filter lives on the provider
+#: (not the group): a group-level filter re-sorts the *joined* member list and
+#: the trailing ``.*`` segment then moves the leading REJECT behind the region
+#: buckets, which defeats the all-dead -> REJECT guarantee.
+CURSOR_PROVIDERS: dict[str, tuple[str, str]] = {
+    "CURSOR": ("cursor-gateway", "cursor-gateway.yaml"),
+    "CURSOR-AGENTN": ("cursor-agentn", "cursor-agentn.yaml"),
+    "CURSOR-API5": ("cursor-api5", "cursor-api5.yaml"),
+}
+
+
+def cursor_provider_names() -> tuple[str, ...]:
+    return tuple(name for name, _file in CURSOR_PROVIDERS.values())
+
 #: mihomo's provider ``interval`` is in **seconds**; the operator input is in
 #: minutes and one hour is the floor (a 60-second refresh hammered the
 #: subscription endpoint and could leave the provider empty).
@@ -247,6 +267,13 @@ def render(
         }
     )
 
+    _add_cursor_providers(
+        providers,
+        subscription_url=subscription_url,
+        interval_seconds=provider_interval_seconds(interval_minutes),
+        provider_dir=os.path.dirname(provider_path) or ".",
+    )
+
     dns = document.setdefault("dns", {})
     profile = document.setdefault("profile", {})
     # A remembered selection survived restarts and kept PROXY on a dead node.
@@ -323,6 +350,33 @@ def provider_interval_seconds(interval_minutes: int) -> int:
     if minutes <= 0:
         raise RenderError("SUBSCRIPTION_INTERVAL must be at least 1 minute")
     return max(PROVIDER_MIN_INTERVAL, minutes * 60)
+
+
+def _add_cursor_providers(
+    providers: dict[str, Any],
+    *,
+    subscription_url: str,
+    interval_seconds: int,
+    provider_dir: str,
+) -> None:
+    """One http provider per CURSOR endpoint, each with its own health ticker."""
+    for group, (name, file_name) in CURSOR_PROVIDERS.items():
+        url, status, interval = CURSOR_PROBES[group]
+        providers[name] = {
+            "type": "http",
+            "url": subscription_url,
+            "path": os.path.join(provider_dir, file_name),
+            "interval": interval_seconds,
+            "filter": policy.CURSOR_ORDER_FILTER,
+            "health-check": {
+                "enable": True,
+                "url": url,
+                "expected-status": status,
+                "interval": interval,
+                "timeout": 8000,
+                "lazy": False,
+            },
+        }
 
 
 def _replace_group(groups: list[dict[str, Any]], payload: dict[str, Any]) -> None:
@@ -407,7 +461,7 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
 
     if valid_nodes:
         for group in groups:
-            if group.get("name") in GROKBOT_PROBES or group.get("name") in CURSOR_PROBES:
+            if group.get("name") in GROKBOT_PROBES:
                 group["use"] = [VALID_PROVIDER_NAME, *group["use"]]
 
     gpt_groups = [
@@ -469,10 +523,24 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
 
     # Fail closed on an all-dead provider pool: mihomo returns ``proxies[0]``
     # when no member is alive, so an explicit leading REJECT is the only member
-    # order that turns "all dead" into REJECT instead of a dead dial.
-    for group in groups:
-        if isinstance(group, dict) and group.get("name") in CURSOR_PROBES:
-            group["proxies"] = [FAIL_CLOSED_MEMBER]
+    # order that turns "all dead" into REJECT instead of a dead dial.  The
+    # US -> JP -> other ordering is carried by the dedicated provider's own
+    # ``filter`` (mihomo applies it at parse time, before the static member),
+    # never by a group-level filter: with several group filters the kernel
+    # re-sorts the joined member list and the trailing ``.*`` bucket moves the
+    # leading REJECT away from position 0.
+    for group_name, (provider_name, _file) in CURSOR_PROVIDERS.items():
+        _replace_group(
+            groups,
+            {
+                "name": group_name,
+                "type": "fallback",
+                "use": [provider_name],
+                "proxies": [FAIL_CLOSED_MEMBER],
+                "empty-fallback": "REJECT",
+                "max-failed-times": 3,
+            },
+        )
 
 
 def _apply_rules(document: dict[str, Any]) -> None:
@@ -558,16 +626,113 @@ _FIRST_MATCH_EXPECTATIONS = {
     "fxg.jinritemai.com": JINRITEMAI_RULE,
     "agentn.global.api5.cursor.sh": CURSOR_EXACT_RULES[0],
     "api5.cursor.sh": CURSOR_EXACT_RULES[1],
+    "api2.cursor.sh": "DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP",
+    "api.origin.cursor.com": "DOMAIN,api.origin.cursor.com,GROKBOT-ORIGIN",
 }
 
 #: Cursor hosts must never be answered by a DIRECT rule.
 _CURSOR_SAMPLE_HOSTS = (
     "cursor.com",
+    "www.cursor.com",
     "api2.cursor.sh",
     "api5.cursor.sh",
     "agentn.global.api5.cursor.sh",
     "cursorapi.com",
+    "cursor.sh",
+    "cursor-auth.com",
+    "cursorvm.com",
+    "api.origin.cursor.com",
 )
+
+#: Positive allowlists for the rendered rule list (P0-3).  Anything outside
+#: these sets - DOMAIN-REGEX, RULE-SET, PROCESS-*, AND/OR/NOT, SUB-RULE, ...
+#: - can bypass the policy without showing up in the individual assertions
+#: below, so it is rejected outright instead of being audited rule by rule.
+RULE_HEADS = frozenset(
+    {"DOMAIN", "DOMAIN-SUFFIX", "GEOSITE", "GEOIP", "IP-CIDR", "IP-CIDR6", "MATCH"}
+)
+GEOSITE_TAGS = frozenset({"private", "cn", "openai", "anthropic", "github", "google", "tiktok"})
+GEOIP_TAGS = frozenset({"private", "cn"})
+#: Every ``DOMAIN,<host>,`` rule must be one of the measured exact hosts.
+EXACT_DOMAINS = frozenset(
+    {
+        "ark.cn-beijing.volces.com",
+        "api2.cursor.sh",
+        "api.origin.cursor.com",
+        "api5.cursor.sh",
+        "agentn.global.api5.cursor.sh",
+    }
+)
+
+
+def _rule_parts(rule: str) -> list[str]:
+    return [part.strip() for part in rule.split(",")]
+
+
+def _rule_target(parts: list[str]) -> str:
+    if parts and parts[0].upper() == "MATCH":
+        return parts[1].upper() if len(parts) > 1 else ""
+    return parts[2].upper() if len(parts) > 2 else ""
+
+
+def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -> None:
+    """Kernel-semantics rule audit: allowlists, targets and first-match order."""
+    geoip_tags: list[str] = []
+    targets = set(groups) | {"DIRECT", FAIL_CLOSED_MEMBER}
+    for index, rule in enumerate(rules):
+        parts = _rule_parts(rule)
+        head = parts[0].upper() if parts else ""
+        require(bool(head), f"rules[{index}] is empty")
+        require(
+            head in RULE_HEADS,
+            f"rules[{index}] uses a rule type outside the policy allowlist ({head})",
+        )
+        if head == "MATCH":
+            require(len(parts) == 2, f"rules[{index}] MATCH must be 'MATCH,<target>'")
+        else:
+            require(
+                len(parts) in (3, 4),
+                f"rules[{index}] must be '<type>,<value>,<target>[,no-resolve]'",
+            )
+        options = [part.lower() for part in parts[3:]]
+        if head in ("IP-CIDR", "IP-CIDR6", "GEOIP"):
+            require(
+                options == ["no-resolve"],
+                f"rules[{index}] {head} must carry exactly no-resolve",
+            )
+        else:
+            require(not options, f"rules[{index}] has unexpected options")
+        target = _rule_target(parts)
+        require(target in targets, f"rules[{index}] targets an unknown proxy '{target}'")
+        value = parts[1].lower() if len(parts) > 1 else ""
+        if head == "GEOSITE":
+            require(
+                value in GEOSITE_TAGS,
+                f"rules[{index}] uses a GEOSITE outside the policy allowlist ({value})",
+            )
+        elif head == "GEOIP":
+            require(
+                value in GEOIP_TAGS,
+                f"rules[{index}] uses a GEOIP outside the policy allowlist ({value})",
+            )
+            require(target == "DIRECT", f"rules[{index}] GEOIP must route DIRECT")
+            geoip_tags.append(value)
+        elif head == "DOMAIN":
+            require(
+                value in EXACT_DOMAINS,
+                f"rules[{index}] exact DOMAIN is outside the measured allowlist ({value})",
+            )
+        elif head.startswith("IP-CIDR"):
+            try:
+                ipaddress.ip_network(value, strict=False)
+            except ValueError as exc:
+                raise RenderError(f"config audit failed: rules[{index}] is not a CIDR") from exc
+
+    require(
+        sorted(geoip_tags) == ["cn", "private"],
+        "there must be exactly one GEOIP,private and one GEOIP,cn rule "
+        "(conflicting GEOIP rules change the direct-route verdict)",
+    )
 
 
 def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool = False) -> None:
@@ -598,6 +763,10 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
     if secret is not None:
         require(document.get("secret") == secret, "rendered secret does not match the input")
     require(not document.get("proxies"), "the rendered config must not inline proxy nodes")
+    require(
+        "skip-cert-verify" not in text,
+        "the rendered config must never disable certificate verification",
+    )
     require(
         document.get("geo-auto-update") is False,
         "geo-auto-update must be false (mihomo -t must never download geo data)",
@@ -681,6 +850,9 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         rules.index("GEOSITE,cn,DIRECT") < len(rules) - 1,
         "GEOSITE,cn,DIRECT must be a matching rule, not the default route",
     )
+    # Kernel-semantics audit of the whole list: the checks below assume only
+    # the allowlisted heads can appear, so this runs before any group audit.
+    _audit_rules(rules, _groups(document), require)
 
     provider = (document.get("proxy-providers") or {}).get(PROVIDER_NAME)
     require(isinstance(provider, dict), f"missing proxy provider '{PROVIDER_NAME}'")
@@ -689,12 +861,42 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
     provider_group_sources = [PROVIDER_NAME]
 
     # ---- group member sources ------------------------------------------
-    known_providers = {PROVIDER_NAME, VALID_PROVIDER_NAME, "source1-local"}
+    known_providers = {
+        PROVIDER_NAME,
+        VALID_PROVIDER_NAME,
+        "source1-local",
+        *cursor_provider_names(),
+    }
+    allowed_provider_types = {"http", "file"}
+    declared = document.get("proxy-providers") or {}
+    for provider_name, payload in declared.items():
+        require(
+            provider_name in known_providers,
+            f"unexpected proxy provider {provider_name!r} (only the declared sources "
+            "may feed the policy groups)",
+        )
+        require(isinstance(payload, dict), f"provider {provider_name} must be a mapping")
+        require(
+            payload.get("type") in allowed_provider_types,
+            f"provider {provider_name} must be an http or file provider",
+        )
+        require(
+            not payload.get("payload") and not payload.get("proxies"),
+            f"provider {provider_name} must not inline nodes (payload/proxies)",
+        )
     known_members = set(groups) | {"DIRECT", FAIL_CLOSED_MEMBER}
     for name, group in groups.items():
         require(
+            not group.get("include-all"),
+            f"{name} must not include every provider (include-all)",
+        )
+        require(
             not group.get("include-all-proxies"),
             f"{name} must not include every provider node (include-all-proxies)",
+        )
+        require(
+            not group.get("include-all-providers"),
+            f"{name} must not include every provider (include-all-providers)",
         )
         members = group.get("proxies") or []
         require(isinstance(members, list), f"{name} proxies must be a list")
@@ -750,10 +952,15 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
     )
 
     require("CODEBUDDY" in groups, "missing proxy group CODEBUDDY")
-    cursor_sources = (
-        [VALID_PROVIDER_NAME, *provider_group_sources] if valid_nodes else provider_group_sources
-    )
-    for name, (url, status, interval) in CURSOR_PROBES.items():
+    # ---- CURSOR: one dedicated provider per endpoint --------------------
+    # The endpoint probe cadence/timeout/status lives on the provider (mihomo
+    # runs one ticker per provider).  The group only names that provider and
+    # the leading REJECT; any group-level probe field would be silently ignored
+    # (same url) or register a second, slower ticker at the provider's cadence,
+    # so their absence is part of the contract.
+    cursor_paths: dict[str, str] = {}
+    for name, (url, status, probe_interval) in CURSOR_PROBES.items():
+        provider_name, _file = CURSOR_PROVIDERS[name]
         group = groups.get(name)
         require(isinstance(group, dict), f"missing proxy group {name}")
         require(group.get("type") == "fallback", f"{name} must be a fallback group")
@@ -762,19 +969,58 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
             f"{name} must begin with {FAIL_CLOSED_MEMBER} (all-dead pool must reject)",
         )
         require("DIRECT" not in (group.get("proxies") or []), f"{name} must never contain DIRECT")
-        require("DIRECT" not in (group.get("use") or []), f"{name} must never draw from DIRECT")
-        require(group.get("use") == cursor_sources, f"{name} provider list changed")
         require(
-            group.get("filter") == policy.CURSOR_ORDER_FILTER,
-            f"{name} must order US -> JP -> other regions",
+            group.get("use") == [provider_name],
+            f"{name} must draw from exactly its endpoint provider '{provider_name}'",
         )
+        require("filter" not in group, f"{name} must not carry a group-level filter")
+        for field_name in ("url", "expected-status", "interval", "timeout", "lazy"):
+            require(
+                field_name not in group,
+                f"{name} must not carry a group-level {field_name} "
+                "(the endpoint provider owns the probe)",
+            )
         require(group.get("empty-fallback") == "REJECT", f"{name} must reject an empty pool")
-        require(group.get("url") == url, f"{name} url must be {url}")
-        require(group.get("expected-status") == status, f"{name} expected-status changed")
-        require(group.get("interval") == interval, f"{name} interval must be {interval}")
-        require(group.get("timeout") == 8000, f"{name} timeout must be 8000")
-        require(group.get("lazy") is False, f"{name} must not be lazy")
         require(group.get("max-failed-times") == 3, f"{name} max-failed-times must be 3")
+
+        cursor = declared.get(provider_name)
+        require(isinstance(cursor, dict), f"missing cursor provider '{provider_name}'")
+        require(cursor.get("type") == "http", f"{provider_name} must be an http provider")
+        require(
+            cursor.get("url") == provider.get("url"),
+            f"{provider_name} must fetch the same subscription",
+        )
+        require(
+            cursor.get("filter") == policy.CURSOR_ORDER_FILTER,
+            f"{provider_name} must order US -> JP -> other regions",
+        )
+        cursor_paths[provider_name] = str(cursor.get("path") or "")
+        require(bool(cursor_paths[provider_name]), f"{provider_name} path is missing")
+        require(
+            cursor.get("interval") == provider.get("interval"),
+            f"{provider_name} refresh interval must match the subscription provider",
+        )
+        probe = cursor.get("health-check") or {}
+        require(probe.get("enable") is True, f"{provider_name} health-check must be enabled")
+        require(probe.get("url") == url, f"{provider_name} probe url must be {url}")
+        require(
+            str(probe.get("expected-status")) == str(status),
+            f"{provider_name} expected-status must be {status}",
+        )
+        require(
+            probe.get("interval") == probe_interval,
+            f"{provider_name} probe interval must be {probe_interval}",
+        )
+        require(probe.get("timeout") == 8000, f"{provider_name} probe timeout must be 8000")
+        require(probe.get("lazy") is False, f"{provider_name} probe must not be lazy")
+    require(
+        len(set(cursor_paths.values())) == len(cursor_paths),
+        "each cursor provider needs its own cache file",
+    )
+    require(
+        str(provider.get("path")) not in set(cursor_paths.values()),
+        "a cursor provider must not share the subscription provider's cache file",
+    )
     require(
         groups["CODEBUDDY"].get("proxies", [None])[0] == "DIRECT",
         "CODEBUDDY must list DIRECT first",
@@ -956,24 +1202,40 @@ def group_specs(text: str) -> list[dict[str, Any]]:
 
     ``groups`` (the diagnostic command) consumes this; it renders and writes
     nothing.  ``uses_provider`` marks the groups using the main subscription whose
-    ``filter`` decides which region pool they draw from.
+    ``filter`` decides which region pool they draw from.  ``filter`` is the
+    effective membership filter: the group's own filter when it has one, else
+    the ordered filter of its (single) provider - the CURSOR groups order nodes
+    on the provider, never on the group.
     """
     yaml = _yaml()
     document = yaml.safe_load(text)
     if not isinstance(document, dict):
         return []
+    provider_filters = {
+        name: payload.get("filter")
+        for name, payload in (document.get("proxy-providers") or {}).items()
+        if isinstance(payload, dict) and isinstance(payload.get("filter"), str)
+    }
+    declared_providers = document.get("proxy-providers") or {}
     specs: list[dict[str, Any]] = []
     for group in document.get("proxy-groups") or []:
         if not (isinstance(group, dict) and isinstance(group.get("name"), str)):
             continue
+        uses = [str(item) for item in group.get("use") or []]
+        if isinstance(group.get("filter"), str):
+            effective_filter = group["filter"]
+        elif len(uses) == 1:
+            effective_filter = provider_filters.get(uses[0])
+        else:
+            effective_filter = None
         specs.append(
             {
                 "name": group["name"],
                 "type": str(group.get("type", "")),
-                "filter": group.get("filter") if isinstance(group.get("filter"), str) else None,
+                "filter": effective_filter,
                 "proxies": [str(item) for item in group.get("proxies") or []],
-                "uses_provider": PROVIDER_NAME in (group.get("use") or []),
-                "uses_supplement": "source1-local" in (group.get("use") or []),
+                "uses_provider": any(item in declared_providers for item in uses),
+                "uses_supplement": "source1-local" in uses,
             }
         )
     return specs
@@ -1017,6 +1279,14 @@ def convert_provider(
         raise RenderError(f"subscription conversion failed: {detail}") from exc
     if not merged:
         raise RenderError("subscription produced no usable nodes")
+    # Certificate revocation must never be disabled: a converter pass-through
+    # of ``skip-cert-verify`` would let a MITM-terminated node be dialed.
+    for index, proxy in enumerate(merged):
+        if proxy.get("skip-cert-verify"):
+            raise RenderError(
+                f"node #{index + 1} disables certificate verification "
+                "(skip-cert-verify); refusing"
+            )
     text = module.to_yaml(merged)
     write_atomic(destination, text, mode=0o600)
     return [str(proxy["name"]) for proxy in merged if proxy.get("name")]
@@ -1089,8 +1359,24 @@ def require_kernel_capability(binary: str, executor: Executor) -> tuple[int, int
     return version
 
 
-def validate(binary: str, config_path: str, home_dir: str, executor: Executor) -> None:
-    """Static ``mihomo -t`` validation; a failure never replaces the live config."""
+def validate(
+    binary: str,
+    config_path: str,
+    home_dir: str,
+    executor: Executor,
+    *,
+    check_kernel: bool = True,
+) -> None:
+    """Static ``mihomo -t`` validation; a failure never replaces the live config.
+
+    The kernel capability gate runs first, so a config can never be validated
+    (and then installed) for a binary that lacks the empty/all-dead REJECT
+    semantics the rendered groups rely on - ``mihomo -t`` alone would accept
+    the same file on an older build.  ``check_kernel=False`` is only for a
+    caller that already ran the same gate itself (``lifecycle.configure``).
+    """
+    if check_kernel:
+        require_kernel_capability(binary, executor)
     result = executor.run([binary, "-t", "-f", config_path, "-d", home_dir])
     if not result.ok:
         raise RenderError(
@@ -1104,6 +1390,7 @@ __all__ = [
     "CONTROLLER_PORT",
     "CURSOR_EXACT_RULES",
     "CURSOR_PROBES",
+    "CURSOR_PROVIDERS",
     "CURSOR_RULES",
     "DNS_PORT",
     "FAKE_IP_RANGE",
@@ -1136,6 +1423,7 @@ __all__ = [
     "VALID_PROVIDER_PATH",
     "audit",
     "convert_provider",
+    "cursor_provider_names",
     "ensure_geodata",
     "group_specs",
     "load_convert_module",

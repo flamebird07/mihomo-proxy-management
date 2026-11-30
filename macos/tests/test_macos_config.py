@@ -232,6 +232,7 @@ def test_validate_fails_on_mihomo_rejection(tmp_path):
 
 def test_validate_passes_on_success(tmp_path):
     executor = FakeExecutor()
+    executor.set("/usr/local/bin/mihomo -v", (0, "Mihomo Meta v1.19.34 darwin arm64\n", ""))
     config.validate("/usr/local/bin/mihomo", str(tmp_path / "c.yaml"), str(tmp_path), executor)
     call = executor.find("/usr/local/bin/mihomo", "-t")
     assert call is not None
@@ -374,22 +375,38 @@ def test_cursor_groups_are_per_node_endpoint_orchestrated():
     """CURSOR: US -> JP -> other, per-endpoint probes, empty pool -> REJECT."""
     document = yaml.safe_load(_render("tun"))
     groups = {group["name"]: group for group in document["proxy-groups"]}
+    providers = document["proxy-providers"]
     assert "CURSOR-US" not in groups and "CURSOR-JP" not in groups
     for name, (url, status, interval) in config.CURSOR_PROBES.items():
         group = groups[name]
+        provider_name, _file = config.CURSOR_PROVIDERS[name]
         assert group["type"] == "fallback"
         assert group["proxies"] == ["REJECT"], "all-dead pool must fall back to REJECT"
-        assert group["use"] == ["subscription"]
-        assert group["filter"] == policy.CURSOR_ORDER_FILTER
+        # Each endpoint owns a dedicated provider: the probe cadence, timeout
+        # and API5 URL can never be borrowed from another endpoint's ticker.
+        assert group["use"] == [provider_name]
+        for key in ("filter", "url", "expected-status", "interval", "timeout", "lazy"):
+            assert key not in group
         assert group["empty-fallback"] == "REJECT"
-        assert (group["url"], group["expected-status"], group["interval"]) == (url, status, interval)
-        assert group["timeout"] == 8000
-        assert group["lazy"] is False
         assert group["max-failed-times"] == 3
+        provider = providers[provider_name]
+        assert provider["type"] == "http"
+        assert provider["url"] == URL
+        assert provider["filter"] == policy.CURSOR_ORDER_FILTER
+        probe = provider["health-check"]
+        assert probe["enable"] is True
+        assert (probe["url"], probe["expected-status"]) == (url, status)
+        assert probe["interval"] == interval
+        assert probe["timeout"] == 8000
+        assert probe["lazy"] is False
     assert (
         config.CURSOR_PROBES["CURSOR-API5"][0]
         != config.CURSOR_PROBES["CURSOR-AGENTN"][0]
     ), "API5 must not share AGENTN's cached probe URL"
+    assert (
+        len({providers[name]["path"] for name in config.cursor_provider_names()})
+        == len(config.CURSOR_PROVIDERS)
+    ), "each endpoint provider needs its own cache file"
 
     rules = document["rules"]
     for rule in config.CURSOR_EXACT_RULES:
@@ -444,11 +461,13 @@ def test_cursor_audit_rejects_drift():
 
 
 def test_cursor_source_combinations_valid_nodes_and_supplement():
-    """node-valid / subscription / enabled source1-local, deduplicated."""
+    """Cursor endpoint groups always draw from their own dedicated provider."""
     document = yaml.safe_load(_render_valid("tun"))
     groups = {group["name"]: group for group in document["proxy-groups"]}
     for name in config.CURSOR_PROBES:
-        assert groups[name]["use"] == [config.VALID_PROVIDER_NAME, "subscription"]
+        provider_name, _file = config.CURSOR_PROVIDERS[name]
+        assert groups[name]["use"] == [provider_name]
+        assert "DIRECT" not in groups[name]["use"]
 
     text = config.render(
         _template(),
@@ -463,7 +482,7 @@ def test_cursor_source_combinations_valid_nodes_and_supplement():
     groups = {group["name"]: group for group in document["proxy-groups"]}
     for name in config.CURSOR_PROBES:
         use = groups[name]["use"]
-        assert use == [config.VALID_PROVIDER_NAME, "subscription", "source1-local"]
+        assert use == [config.CURSOR_PROVIDERS[name][0]]
         assert len(use) == len(set(use)), "provider list must be deduplicated"
         assert "DIRECT" not in use
 
@@ -682,6 +701,48 @@ def test_audit_rejects_a_shadowing_direct_rule():
     broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
     with pytest.raises(config.RenderError):
         config.audit(broken, mode="tun")
+
+
+def test_audit_rejects_kernel_semantics_bypasses():
+    """Rule-priority bypasses: regex heads, unmeasured exact domains, a second
+    GEOIP verdict and certificate-verification weakening are all refused."""
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].insert(3, "DOMAIN-REGEX,(?i).*cursor.*,CURSOR")
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="outside the policy allowlist"):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].insert(3, "DOMAIN,unmeasured.example,CURSOR")
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="outside the measured allowlist"):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].insert(3, "GEOIP,us,DIRECT,no-resolve")
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].insert(3, "GEOIP,cn,DIRECT,no-resolve")
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="exactly one GEOIP"):
+        config.audit(broken, mode="tun")
+
+
+def test_audit_and_converter_reject_skip_cert_verify():
+    broken = _render("tun").replace("mode: rule", "skip-cert-verify: true\nmode: rule", 1)
+    with pytest.raises(config.RenderError, match="certificate verification"):
+        config.audit(broken, mode="tun")
+
+    # The rendered production config carries no verification weakening and no
+    # command-line ``-k`` anywhere.
+    rendered = _render("tun")
+    assert "skip-cert-verify" not in rendered
+    document = yaml.safe_load(rendered)
+    for provider in (document.get("proxy-providers") or {}).values():
+        assert "skip-cert-verify" not in (provider.get("health-check") or {})
 
     document = yaml.safe_load(_render("tun"))
     cn_index = document["rules"].index("GEOSITE,cn,DIRECT")

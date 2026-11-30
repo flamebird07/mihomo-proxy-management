@@ -115,6 +115,7 @@ class Stats:
         self.skipped_non_node = 0
         self.skipped_unsupported = 0
         self.failed = 0
+        self.stripped_insecure = 0
         self.input_format = "unrecognised"
 
     def summary(self) -> str:
@@ -125,7 +126,8 @@ class Stats:
             f"skipped_unknown={self.skipped_unknown} "
             f"skipped_non_uri={self.skipped_non_uri} "
             f"skipped_non_node={self.skipped_non_node} "
-            f"skipped_unsupported={self.skipped_unsupported} failed={self.failed}"
+            f"skipped_unsupported={self.skipped_unsupported} failed={self.failed} "
+            f"stripped_insecure={self.stripped_insecure}"
         )
 
 
@@ -977,7 +979,17 @@ def convert_content(
             stats.skipped_malformed += 1
             warn(f"node#{index + 1}: non-serializable node; skipped")
             continue
+        # Certificate revocation is never disabled downstream either, but an
+        # upstream ``skip-cert-verify`` must not even reach the candidate pool:
+        # strip it here, at the single funnel every input format passes.
+        if proxy.pop("skip-cert-verify", None) is not None:
+            stats.stripped_insecure += 1
         valid.append(proxy)
+    if stats.stripped_insecure:
+        warn(
+            f"stripped skip-cert-verify from {stats.stripped_insecure} node(s); "
+            "certificate verification stays enabled"
+        )
     stats.output_nodes = len(valid)
     return valid, stats
 

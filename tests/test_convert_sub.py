@@ -573,7 +573,9 @@ class SingboxTests(unittest.TestCase):
         self.assertEqual(proxies[3]["uuid"], nodes[3]["uuid"])
         self.assertEqual(proxies[5]["password"], "SYNTH_PASSWORD")
         self.assertNotIn("uuid", proxies[5])
-        self.assertFalse(proxies[5]["skip-cert-verify"])
+        # skip-cert-verify never reaches the candidate pool
+        self.assertNotIn("skip-cert-verify", proxies[5])
+        self.assertGreaterEqual(stats.stripped_insecure, 1)
         self.assertNotIn("SYNTH_", "\n".join(warns))
 
     def test_tls_transport_and_protocol_options(self):
@@ -971,6 +973,24 @@ class PowerShellIsolationTests(unittest.TestCase):
                     self.assertEqual(result.returncode, expected, result.stderr.decode(errors="replace"))
                     with open(output, encoding="utf-8") as handle:
                         self.assertEqual(handle.read(), "ORIGINAL" if expected == 3 else "CANDIDATE")
+
+
+class SkipCertVerifyStripTests(unittest.TestCase):
+    def test_the_candidate_funnel_strips_every_verification_weakening(self):
+        text = (
+            "proxies:\n"
+            "  - name: a\n    type: ss\n    server: h.example\n    port: 1\n"
+            "    cipher: aes-128-gcm\n    password: p\n    skip-cert-verify: true\n"
+            "  - name: b\n    type: trojan\n    server: h.example\n    port: 2\n"
+            "    password: p\n    skip-cert-verify: false\n"
+        )
+        warns = []
+        proxies, stats = convert_sub.convert_content(text, warn=warns.append)
+        self.assertEqual(len(proxies), 2)
+        for proxy in proxies:
+            self.assertNotIn("skip-cert-verify", proxy)
+        self.assertEqual(stats.stripped_insecure, 2)
+        self.assertTrue(any("certificate verification stays enabled" in line for line in warns))
 
 
 if __name__ == "__main__":
