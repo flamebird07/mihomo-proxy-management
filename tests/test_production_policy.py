@@ -47,9 +47,11 @@ CURSOR_DOMAINS = (
 
 BUILTIN_POLICIES = {"DIRECT", "REJECT", "COMPATIBLE", "PASS"}
 
+US_PATTERN = r"(?i)美国|美國|\bUS\b|USA|United States|🇺🇸"
+JP_PATTERN = r"(?i)日本|\bJP\b|Japan|🇯🇵"
+CURSOR_ORDER_FILTER = "`".join([US_PATTERN, JP_PATTERN, ".*"])
+
 FILTERS = {
-    "CURSOR-US": r"(?i)美国|美國|\bUS\b|USA|United States|🇺🇸",
-    "CURSOR-JP": r"(?i)日本|\bJP\b|Japan|🇯🇵",
     "CODEBUDDY-HK": r"(?i)香港|\bHK\b|Hong ?Kong|🇭🇰",
     "CODEBUDDY-TW": r"(?i)台湾|台灣|\bTW\b|Taiwan|🇹🇼",
     "CODEBUDDY-SG": r"(?i)新加坡|\bSG\b|Singapore|🇸🇬",
@@ -172,31 +174,72 @@ class TemplateStructureTests(unittest.TestCase):
         self.assertEqual(self.rules[-1], "MATCH,PROXY")
 
     # ---- CURSOR ---------------------------------------------------------
-    def test_cursor_group_shape(self):
-        group = self.groups["CURSOR"]
-        self.assertEqual(group["type"], "fallback")
-        self.assertEqual(group["proxies"], ["CURSOR-US", "CURSOR-JP"])
-        self.assertEqual(group["interval"], 180)
-        self.assertIs(group["lazy"], False)
-        self.assertEqual(group["timeout"], 8000)
+    CURSOR_PROBES = {
+        "CURSOR": ("https://cursor.com/", 200, 120),
+        "CURSOR-AGENTN": ("https://agentn.global.api5.cursor.sh/", 200, 60),
+        "CURSOR-API5": ("https://agentn.global.api5.cursor.sh/", 200, 60),
+    }
+
+    def test_cursor_groups_are_per_node_endpoint_orchestrated(self):
+        for name, (url, status, interval) in self.CURSOR_PROBES.items():
+            group = self.groups[name]
+            self.assertEqual(group["type"], "fallback", name)
+            self.assertNotIn("proxies", group, "%s must use individual provider nodes" % name)
+            self.assertEqual(group.get("use"), ["subscription"], name)
+            self.assertEqual(str(group.get("filter")), CURSOR_ORDER_FILTER, name)
+            self.assertEqual(group.get("empty-fallback"), "REJECT", name)
+            self.assertEqual(group.get("url"), url, name)
+            self.assertEqual(group.get("expected-status"), status, name)
+            self.assertEqual(group.get("interval"), interval, name)
+            self.assertEqual(group.get("timeout"), 8000, name)
+            self.assertIs(group.get("lazy"), False, name)
+            self.assertEqual(group.get("max-failed-times"), 3, name)
+
+    def test_cursor_groups_never_contain_direct(self):
+        for name in self.CURSOR_PROBES:
+            group = self.groups[name]
+            self.assertNotIn("DIRECT", group.get("proxies") or [], name)
+            self.assertNotIn("DIRECT", group.get("use") or [], name)
+        # no cursor rule may target DIRECT/COMPATIBLE
+        for rule in self.rules:
+            if "cursor" in rule.lower():
+                self.assertNotIn(rule_target(rule), ("DIRECT", "COMPATIBLE"), rule)
 
     def test_cursor_probe_urls_are_official_and_token_free(self):
-        for name in ("CURSOR", "CURSOR-US", "CURSOR-JP"):
+        for name in self.CURSOR_PROBES:
             url = str(self.groups[name].get("url") or "")
             host = re.match(r"https://([^/?#]+)(/[^\?]*)?$", url)
             self.assertIsNotNone(host, "%s probe url must be a plain official path: %r" % (name, url))
-            self.assertTrue(
-                host.group(1) == "cursor.com" or host.group(1).endswith(".cursor.com"),
-                "%s probe url must use the official domain: %r" % (name, url),
+            self.assertIn(
+                host.group(1),
+                ("cursor.com", "agentn.global.api5.cursor.sh"),
+                "%s probe url must use an official measured domain: %r" % (name, url),
             )
 
-    def test_cursor_subgroups_pull_us_then_jp_from_the_subscription(self):
-        for name in ("CURSOR-US", "CURSOR-JP"):
-            group = self.groups[name]
-            self.assertEqual(group["type"], "fallback", name)
-            self.assertEqual(group.get("use"), ["subscription"], name)
-            self.assertNotIn("proxies", group, "%s must not list literal members" % name)
-            self.assertEqual(str(group.get("filter")), FILTERS[name], name)
+    def test_cursor_legacy_region_subgroups_are_gone(self):
+        self.assertNotIn("CURSOR-US", self.groups)
+        self.assertNotIn("CURSOR-JP", self.groups)
+
+    def test_api5_exact_rules_shadow_the_cursor_suffix_rules(self):
+        exact = [
+            "DOMAIN,agentn.global.api5.cursor.sh,CURSOR-AGENTN",
+            "DOMAIN,api5.cursor.sh,CURSOR-API5",
+        ]
+        first_suffix = min(
+            self.rules.index("DOMAIN-SUFFIX,cursor.sh,CURSOR"),
+            self.rules.index("DOMAIN-SUFFIX,cursor.com,CURSOR"),
+        )
+        for rule in exact:
+            self.assertIn(rule, self.rules)
+            self.assertLess(self.rules.index(rule), first_suffix, "%s must precede the suffix rules" % rule)
+        # the api5 suffix rule is only allowed after live-subdomain proof; the
+        # 2026-11-29 measurement found the bare apex NXDOMAIN -> no suffix rule
+        self.assertNotIn("DOMAIN-SUFFIX,api5.cursor.sh,CURSOR-API5", self.rules)
+        # GROKBOT backends keep their exact rules ahead of every cursor rule
+        self.assertLess(
+            self.rules.index("DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP"), first_suffix)
+        self.assertLess(
+            self.rules.index("DOMAIN,api.origin.cursor.com,GROKBOT-ORIGIN"), first_suffix)
 
     # ---- CODEBUDDY ------------------------------------------------------
     def test_codebuddy_group_shape(self):
@@ -239,38 +282,35 @@ class TemplateStructureTests(unittest.TestCase):
                 )
 
     # ---- GROKBOT --------------------------------------------------------
-    def test_grokbot_group_shape(self):
-        """x.ai/grok.com must never fall to DIRECT: AUTO-FOREIGN is the last member."""
-        group = self.groups["GROKBOT"]
-        self.assertEqual(group["type"], "fallback")
-        self.assertEqual(
-            group["proxies"],
-            ["GROKBOT-US", "GROKBOT-SG", "GROKBOT-JP", "AUTO-FOREIGN"],
-        )
-        self.assertEqual(group["interval"], 300)
-        self.assertIs(group["lazy"], False)
-        self.assertEqual(group["timeout"], 8000)
-        self.assertEqual(group["max-failed-times"], 3)
+    def test_grokbot_checks_each_service_on_individual_nodes(self):
+        probes = {
+            "GROKBOT": ("https://grok.com/cdn-cgi/trace", 200),
+            "GROKBOT-DESKTOP": ("https://api2.cursor.sh/", "200-399/401/404/405"),
+            "GROKBOT-ORIGIN": ("https://api.origin.cursor.com/", "200-399/401/404/405"),
+            "GROKBOT-API": ("https://api.x.ai/v1/models", "200-299/401"),
+        }
+        for name, (url, status) in probes.items():
+            group = self.groups[name]
+            self.assertEqual(group["type"], "fallback")
+            self.assertNotIn("proxies", group)
+            self.assertEqual(group["use"], ["subscription"])
+            self.assertEqual(group["filter"].split("`"), [
+                FILTERS["GROKBOT-US"], FILTERS["GROKBOT-SG"], FILTERS["GROKBOT-JP"], ".*",
+            ])
+            self.assertEqual(group["empty-fallback"], "REJECT")
+            self.assertEqual(group["url"], url)
+            self.assertEqual(group["expected-status"], status)
+            self.assertIs(group["lazy"], False)
+            self.assertEqual(group["interval"], 300)
 
-    def test_grokbot_probe_urls_use_grok_com(self):
-        for name in ("GROKBOT", "GROKBOT-US", "GROKBOT-SG", "GROKBOT-JP"):
-            url = str(self.groups[name].get("url") or "")
-            self.assertRegex(url, r"^https://([a-z0-9-]+\.)*grok\.com(/[^\?]*)?$", url)
-            self.assertEqual(self.groups[name].get("expected-status"), 200)
-
-    def test_grokbot_routes_x_ai_and_grok_com(self):
-        rules = self.rules
-        self.assertIn("DOMAIN-SUFFIX,x.ai,GROKBOT", rules)
-        self.assertIn("DOMAIN-SUFFIX,grok.com,GROKBOT", rules)
-        self.assertNotIn("DOMAIN-SUFFIX,x.ai,US-FAST", rules)
-        self.assertNotIn("DOMAIN-SUFFIX,grok.com,US-FAST", rules)
-        cn = self.rule_index("GEOSITE,cn")
-        self.assertIsNotNone(cn, "GEOSITE,cn rule missing")
-        grok = min(
-            rules.index("DOMAIN-SUFFIX,x.ai,GROKBOT"),
-            rules.index("DOMAIN-SUFFIX,grok.com,GROKBOT"),
-        )
-        self.assertLess(grok, cn, "grok rules must precede the CN direct rule")
+    def test_grokbot_routes_web_api_and_desktop_backends(self):
+        for rule, before in (
+            ("DOMAIN-SUFFIX,x.ai,GROKBOT-API", "GEOSITE,cn,DIRECT"),
+            ("DOMAIN-SUFFIX,grok.com,GROKBOT", "GEOSITE,cn,DIRECT"),
+            ("DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP", "DOMAIN-SUFFIX,cursor.sh,CURSOR"),
+            ("DOMAIN,api.origin.cursor.com,GROKBOT-ORIGIN", "DOMAIN-SUFFIX,cursor.com,CURSOR"),
+        ):
+            self.assertLess(self.rules.index(rule), self.rules.index(before))
 
     def test_grokbot_in_global(self):
         self.assertIn("GROKBOT", self.groups["GLOBAL"]["proxies"])

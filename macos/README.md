@@ -396,12 +396,12 @@ override 完全不参与，验证不可能被导向别的文件。两个 plist�
 | `CODEBUDDY-SG` | fallback | `(?i)新加坡\|\bSG\b\|Singapore\|🇸🇬` | CODEBUDDY 新加坡（生产出现 1 次） |
 | `CODEBUDDY-JP` | fallback | `(?i)日本\|\bJP\b\|Japan\|🇯🇵` | CODEBUDDY 日本（生产最后一位） |
 | `CODEBUDDY` | fallback | `[DIRECT, CODEBUDDY-HK, CODEBUDDY-TW, CODEBUDDY-SG, CODEBUDDY-JP]`，interval 60 | DIRECT → 香港 → 台湾 → 新加坡 → 日本 |
-| `GROKBOT-US` / `GROKBOT-SG` / `GROKBOT-JP` | fallback，url `https://grok.com/cdn-cgi/trace`，expected-status 200，interval 300，timeout 8000，lazy false，max-failed-times 3 | 生产 GROKBOT 组的区域候选（严格 US/SG/JP 过滤，与 GPT 子组同一套常量） |
-| `GROKBOT` | fallback | `[GROKBOT-US, GROKBOT-SG, GROKBOT-JP, AUTO-FOREIGN]`，同 url/interval | 生产 GROKBOT 组：x.ai/grok.com 专用。**末位必须是 AUTO-FOREIGN 而非 DIRECT**——x.ai 在大陆不能直连，三个区域池全空/全死时由任意存活节点兜底。曾用路由 `x.ai → US-FAST`：US-FAST 空池时 mihomo 把组静默降级为 COMPATIBLE（≈直连），这就是 grok bot 连不上的根因（2026-11-17） |
+| `GROKBOT-US` / `GROKBOT-SG` / `GROKBOT-JP` | 区域测速 | 分别按地区查看节点对 grok.com 的响应 |
+| `GROKBOT` / `GROKBOT-API` | 逐节点 fallback | 分别探测 `grok.com/cdn-cgi/trace` 和 `api.x.ai/v1/models` |
+| `GROKBOT-DESKTOP` / `GROKBOT-ORIGIN` | 逐节点 fallback | 分别探测 `api2.cursor.sh` 和 `api.origin.cursor.com`，精确域名规则先于 Cursor 的后缀规则 |
 
-GROKBOT 组直接来自共享模板（与生产一致），macOS 渲染器不重写它，只由 `audit()` 锁定不变量
-（成员顺序、url、expected-status、AUTO-FOREIGN 兜底）；`policy` 对 GROKBOT 区域零匹配只**警告**
-（有 AUTO-FOREIGN 兜底，不 fatal）。`GLOBAL` 与 Windows 一样包含 GROKBOT 供手动切换。
+这四个路由组从 `node-valid`（存在时）、订阅和本地补充源取节点，按美国、新加坡、日本、其他地区排序，
+各自根据对应端点探测结果切换。没有候选节点时拒绝连接。未登录探测使用服务端的预期 HTTP 状态判断连通性。
 
 ### macOS 专用覆盖（模板不动）
 
@@ -492,9 +492,7 @@ TUN 判定链（缺一不可）：
 4. LaunchDaemon running；
 5. `127.0.0.1:9090/version` 可用（带 secret 认证）；
 6. provider healthcheck **已触发**且至少一个节点存活；并且 `AUTO-FOREIGN` 与 `GPT` 两个组
-   都有存活节点（`/proxies` 的 `alive`）。`GROKBOT` 不需要单独进健康门：它的最后一位
-   fallback 成员是 `AUTO-FOREIGN`，`AUTO-FOREIGN` 存活即 GROKBOT 存活；多加一个名字只会
-   多一种失败形态，不会多一分覆盖；
+   都有存活节点（`/proxies` 的 `alive`）。Grok Bot 各后端的探测在启动后独立运行；
 7. 注入式探针观察到**新增的 `utun*`** 或默认路由切到 `utun*`（仅“存在 utun”不算成功，
    其他 VPN 也会创建 utun）。
 

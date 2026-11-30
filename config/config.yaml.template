@@ -1,4 +1,4 @@
-﻿# =====================================================================
+# =====================================================================
 # Mihomo (Clash.Meta) 配置模板 - 由 install.ps1 替换占位符后生成
 # Config template - run scripts\install.ps1 to generate the real config.
 #
@@ -115,36 +115,39 @@ proxy-groups:
     tolerance: 100
     timeout: 5000
 
-  # ---- CURSOR: 美国优先，日本兜底（无 DIRECT） ----
-  - name: CURSOR-US
+  # ---- CURSOR: 端点逐节点编排，US → JP → 其他（严禁 DIRECT） ----
+  # 三个组用各自的真实端点逐节点验证；探针结果按节点×端点缓存：
+  # agentn/api5 60s、主站 120s、单次探测超时 8s。
+  # 实测（2026-11-29，经已验证美国出口，严格证书校验）：
+  #   https://cursor.com/                     -> 200（无跳转）
+  #   https://agentn.global.api5.cursor.sh/   -> 200（"Welcome to Cursor."）
+  #   https://api5.cursor.sh/                 -> NXDOMAIN（AWS 权威 DNS），
+  #     无法作为探针，CURSOR-API5 复用同服务已测活的 agentn 端点；
+  #     也因此不加 DOMAIN-SUFFIX,api5.cursor.sh（其他 api5 子域未测活）。
+  # 空池 empty-fallback: REJECT——CURSOR 链路绝不允许静默降级成直连。
+  - &cursor-fallback
+    name: CURSOR
     type: fallback
     use:
       - subscription
-    filter: '(?i)美国|美國|\bUS\b|USA|United States|🇺🇸'
+    filter: '(?i)美国|美國|\bUS\b|USA|United States|🇺🇸`(?i)日本|\bJP\b|Japan|🇯🇵`.*'
+    empty-fallback: REJECT
     url: https://cursor.com/
-    interval: 180
+    expected-status: 200
+    interval: 120
     timeout: 8000
     lazy: false
+    max-failed-times: 3
 
-  - name: CURSOR-JP
-    type: fallback
-    use:
-      - subscription
-    filter: '(?i)日本|\bJP\b|Japan|🇯🇵'
-    url: https://cursor.com/
-    interval: 180
-    timeout: 8000
-    lazy: false
+  - <<: *cursor-fallback
+    name: CURSOR-AGENTN
+    url: https://agentn.global.api5.cursor.sh/
+    interval: 60
 
-  - name: CURSOR
-    type: fallback
-    proxies:
-      - CURSOR-US
-      - CURSOR-JP
-    url: https://cursor.com/
-    interval: 180
-    timeout: 8000
-    lazy: false
+  - <<: *cursor-fallback
+    name: CURSOR-API5
+    url: https://agentn.global.api5.cursor.sh/
+    interval: 60
 
   # ---- CODEBUDDY: DIRECT 首位，其后 香港→台湾→新加坡→日本 ----
   - name: CODEBUDDY-HK
@@ -205,9 +208,7 @@ proxy-groups:
     tolerance: 50
     timeout: 5000
 
-  # ---- GROKBOT: 美国 → 新加坡 → 日本，末位 AUTO-FOREIGN 兜底 ----
-  # x.ai / grok.com 在大陆不能直连：区域池全空或全死时必须落到
-  # AUTO-FOREIGN（任意存活节点），绝不允许静默降级成 DIRECT。
+  # 保留区域组供独立测速。实际路由组直接检查每个节点。
   - name: GROKBOT-US
     type: fallback
     use:
@@ -244,19 +245,36 @@ proxy-groups:
     lazy: false
     max-failed-times: 3
 
-  - name: GROKBOT
+  # 依次尝试 US、SG、JP 和其他节点。各组以自己的服务端点做健康检查。
+  - &grokbot-fallback
+    name: GROKBOT
     type: fallback
-    proxies:
-      - GROKBOT-US
-      - GROKBOT-SG
-      - GROKBOT-JP
-      - AUTO-FOREIGN
+    use:
+      - subscription
+    filter: '(?i)美国|美國|\bUS\b|USA|United States|🇺🇸`(?i)新加坡|\bSG\b|Singapore|🇸🇬`(?i)日本|\bJP\b|Japan|🇯🇵`.*'
+    empty-fallback: REJECT
     url: https://grok.com/cdn-cgi/trace
     expected-status: 200
     interval: 300
     timeout: 8000
     lazy: false
     max-failed-times: 3
+
+  # 未登录探测允许服务端拒绝认证或返回不存在，排除 403 和 5xx。
+  - <<: *grokbot-fallback
+    name: GROKBOT-DESKTOP
+    url: https://api2.cursor.sh/
+    expected-status: 200-399/401/404/405
+
+  - <<: *grokbot-fallback
+    name: GROKBOT-ORIGIN
+    url: https://api.origin.cursor.com/
+    expected-status: 200-399/401/404/405
+
+  - <<: *grokbot-fallback
+    name: GROKBOT-API
+    url: https://api.x.ai/v1/models
+    expected-status: 200-299/401
 
   - name: VIETNAM
     type: select
@@ -295,9 +313,17 @@ rules:
   - GEOSITE,anthropic,US-FAST
   - GEOSITE,github,US-FAST
   - GEOSITE,google,PROXY
-  - DOMAIN-SUFFIX,x.ai,GROKBOT
+  - DOMAIN-SUFFIX,x.ai,GROKBOT-API
   - DOMAIN-SUFFIX,grok.com,GROKBOT
   - DOMAIN-SUFFIX,chatgpt.com,US-FAST
+
+  # Grok Bot 后端须优先于 Cursor 的域名后缀规则。
+  - DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP
+  - DOMAIN,api.origin.cursor.com,GROKBOT-ORIGIN
+
+  # api5 精确域须优先于 cursor.sh 后缀及一切宽规则。
+  - DOMAIN,agentn.global.api5.cursor.sh,CURSOR-AGENTN
+  - DOMAIN,api5.cursor.sh,CURSOR-API5
 
   # Cursor 五域
   - DOMAIN-SUFFIX,cursor.com,CURSOR

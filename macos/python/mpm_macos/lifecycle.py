@@ -1764,9 +1764,7 @@ def _readiness(ctx: Context, secrets: Secrets) -> str:
 
 
 #: Groups that must have at least one live node before a start counts as good.
-#: GROKBOT needs no separate entry: its last fallback member is AUTO-FOREIGN,
-#: so it is live whenever AUTO-FOREIGN is (an extra name here would only add a
-#: failure mode, not coverage).
+#: Grok Bot probes run per endpoint, independently of the core startup gate.
 REQUIRED_HEALTHY_GROUPS = ("AUTO-FOREIGN", "GPT")
 
 #: A url-test group reports ``alive: false`` until its first round of delay

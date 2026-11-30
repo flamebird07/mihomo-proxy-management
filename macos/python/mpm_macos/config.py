@@ -69,19 +69,45 @@ CURSOR_RULES = tuple(
 #   ``store-selected`` remembered a dead Taiwanese node across restarts;
 # * fake-ip used Nextin's 198.18.0.1/16.
 
-#: Strict region filters - identical to the CURSOR-US / CURSOR-JP constants in
+#: Strict region filters - identical to the pattern constants in
 #: ``mpm_common.policy`` so there is exactly one definition per region.
-US_FILTER = policy.CURSOR_REGIONS["US"][1]
-JP_FILTER = policy.CURSOR_REGIONS["JP"][1]
+US_FILTER = policy.CURSOR_REGIONS["US"]
+JP_FILTER = policy.CURSOR_REGIONS["JP"]
 SG_FILTER = policy.CODEBUDDY_REGIONS["SG"][1]
 REGION_FILTERS = {"US": US_FILTER, "SG": SG_FILTER, "JP": JP_FILTER}
 
 US_FAST_URL = "https://www.gstatic.com/generate_204"
 AUTO_FOREIGN_URL = "https://www.gstatic.com/generate_204"
 GPT_URL = "https://chatgpt.com/cdn-cgi/trace"
-# GROKBOT groups and rules live in the shared template (same as production
-# 2209); macOS only audits them here.
 GROKBOT_URL = "https://grok.com/cdn-cgi/trace"
+GROKBOT_FILTER = "`".join([US_FILTER, SG_FILTER, JP_FILTER, ".*"])
+GROKBOT_PROBES = {
+    "GROKBOT": (GROKBOT_URL, 200),
+    "GROKBOT-DESKTOP": ("https://api2.cursor.sh/", "200-399/401/404/405"),
+    "GROKBOT-ORIGIN": ("https://api.origin.cursor.com/", "200-399/401/404/405"),
+    "GROKBOT-API": ("https://api.x.ai/v1/models", "200-299/401"),
+}
+
+#: CURSOR is orchestrated per node against its real endpoint (US -> JP -> any
+#: other region, ``empty-fallback: REJECT``, never DIRECT).  Probe URLs and
+#: allowed status codes were measured on 2026-11-29 through a verified US exit
+#: with strict certificate validation (no ``-k``): ``cursor.com`` and
+#: ``agentn.global.api5.cursor.sh`` both answer 200 without credentials; 403,
+#: 5xx, EOF and redirects are rejected by locking expected-status to 200.
+#: ``api5.cursor.sh`` itself is NXDOMAIN (authoritative AWS DNS), so
+#: CURSOR-API5 probes the same service's live agentn endpoint and no
+#: ``DOMAIN-SUFFIX,api5.cursor.sh`` rule is added (other api5 subdomains did
+#: not prove to be the same live service).  Probe result caching per
+#: node x endpoint: 60 s (agentn/api5), 120 s (main site), 8 s timeout.
+CURSOR_PROBES = {
+    "CURSOR": ("https://cursor.com/", 200, 120),
+    "CURSOR-AGENTN": ("https://agentn.global.api5.cursor.sh/", 200, 60),
+    "CURSOR-API5": ("https://agentn.global.api5.cursor.sh/", 200, 60),
+}
+CURSOR_EXACT_RULES = (
+    "DOMAIN,agentn.global.api5.cursor.sh,CURSOR-AGENTN",
+    "DOMAIN,api5.cursor.sh,CURSOR-API5",
+)
 
 #: mihomo's provider ``interval`` is in **seconds**; the operator input is in
 #: minutes and one hour is the floor (a 60-second refresh hammered the
@@ -111,10 +137,11 @@ GLOBAL_MEMBERS = [
     "DIRECT",
 ]
 GPT_MEMBERS = ["GPT-US", "GPT-SG", "GPT-JP"]
-GROKBOT_MEMBERS = ["GROKBOT-US", "GROKBOT-SG", "GROKBOT-JP", "AUTO-FOREIGN"]
 GROKBOT_RULES = (
-    "DOMAIN-SUFFIX,x.ai,GROKBOT",
+    "DOMAIN-SUFFIX,x.ai,GROKBOT-API",
     "DOMAIN-SUFFIX,grok.com,GROKBOT",
+    "DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP",
+    "DOMAIN,api.origin.cursor.com,GROKBOT-ORIGIN",
 )
 
 _PLACEHOLDER = re.compile(r"__[A-Z0-9_]+__")
@@ -252,8 +279,8 @@ def render(
             "health-check": dict(health_check),
         }
         for group in document["proxy-groups"]:
-            if group.get("use") == [PROVIDER_NAME]:
-                group["use"].append("source1-local")
+            if PROVIDER_NAME in (group.get("use") or []):
+                group["use"] = list(dict.fromkeys([*group["use"], "source1-local"]))
     _apply_rules(document)
 
     text = yaml.safe_dump(document, allow_unicode=True, sort_keys=False, width=120)
@@ -356,6 +383,11 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
             "max-failed-times": 3,
         },
     )
+
+    if valid_nodes:
+        for group in groups:
+            if group.get("name") in GROKBOT_PROBES or group.get("name") in CURSOR_PROBES:
+                group["use"] = [VALID_PROVIDER_NAME, *group["use"]]
 
     gpt_groups = [
         _region_group("GPT-US", "US", url=GPT_URL, interval=300, timeout=8000),
@@ -582,19 +614,28 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         "profile.store-selected must be false (no remembered dead node)",
     )
 
-    for name in ("CURSOR", "CURSOR-US", "CURSOR-JP", "CODEBUDDY"):
-        require(name in groups, f"missing proxy group {name}")
-    require(
-        groups["CURSOR"].get("type") == "fallback",
-        "CURSOR must be a fallback group",
+    require("CODEBUDDY" in groups, "missing proxy group CODEBUDDY")
+    cursor_sources = (
+        [VALID_PROVIDER_NAME, *provider_group_sources] if valid_nodes else provider_group_sources
     )
-    require(
-        groups["CURSOR"].get("proxies") == ["CURSOR-US", "CURSOR-JP"],
-        "CURSOR must list CURSOR-US then CURSOR-JP",
-    )
-    require(groups["CURSOR"].get("interval") == 180, "CURSOR interval must be 180")
-    require(groups["CURSOR"].get("lazy") is False, "CURSOR must not be lazy")
-    require(groups["CURSOR"].get("timeout") == 8000, "CURSOR timeout must be 8000")
+    for name, (url, status, interval) in CURSOR_PROBES.items():
+        group = groups.get(name)
+        require(isinstance(group, dict), f"missing proxy group {name}")
+        require(group.get("type") == "fallback", f"{name} must be a fallback group")
+        require("proxies" not in group, f"{name} must use individual provider nodes")
+        require("DIRECT" not in (group.get("proxies") or []), f"{name} must never contain DIRECT")
+        require(group.get("use") == cursor_sources, f"{name} provider list changed")
+        require(
+            group.get("filter") == policy.CURSOR_ORDER_FILTER,
+            f"{name} must order US -> JP -> other regions",
+        )
+        require(group.get("empty-fallback") == "REJECT", f"{name} must reject an empty pool")
+        require(group.get("url") == url, f"{name} url must be {url}")
+        require(group.get("expected-status") == status, f"{name} expected-status changed")
+        require(group.get("interval") == interval, f"{name} interval must be {interval}")
+        require(group.get("timeout") == 8000, f"{name} timeout must be 8000")
+        require(group.get("lazy") is False, f"{name} must not be lazy")
+        require(group.get("max-failed-times") == 3, f"{name} max-failed-times must be 3")
     require(
         groups["CODEBUDDY"].get("proxies", [None])[0] == "DIRECT",
         "CODEBUDDY must list DIRECT first",
@@ -667,22 +708,21 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         require(gpt.get("interval") == 300, "GPT interval must be 300")
         require(gpt.get("max-failed-times") == 3, "GPT max-failed-times must be 3")
 
-    # GROKBOT comes from the shared template; the audit keeps it from drifting.
-    # The region subgroups' filter/fallback/use are enforced by the
-    # policy.expected_filters() loop above (GROKBOT-US/SG/JP).
-    grokbot = groups.get("GROKBOT")
-    require(isinstance(grokbot, dict), "missing proxy group GROKBOT")
-    require(grokbot.get("type") == "fallback", "GROKBOT must be a fallback group")
-    require(
-        grokbot.get("proxies") == GROKBOT_MEMBERS,
-        f"GROKBOT must list {GROKBOT_MEMBERS} (AUTO-FOREIGN last, never DIRECT)",
-    )
-    require(grokbot.get("url") == GROKBOT_URL, f"GROKBOT url must be {GROKBOT_URL}")
-    require(grokbot.get("expected-status") == 200, "GROKBOT expected-status must be 200")
-    require(grokbot.get("interval") == 300, "GROKBOT interval must be 300")
-    require(grokbot.get("timeout") == 8000, "GROKBOT timeout must be 8000")
-    require(grokbot.get("lazy") is False, "GROKBOT must not be lazy")
-    require(grokbot.get("max-failed-times") == 3, "GROKBOT max-failed-times must be 3")
+    grokbot_sources = [VALID_PROVIDER_NAME, *provider_group_sources] if valid_nodes else provider_group_sources
+    for name, (url, status) in GROKBOT_PROBES.items():
+        group = groups.get(name)
+        require(isinstance(group, dict), f"missing proxy group {name}")
+        require(group.get("type") == "fallback", f"{name} must be a fallback group")
+        require("proxies" not in group, f"{name} must use individual provider nodes")
+        require(group.get("use") == grokbot_sources, f"{name} provider list changed")
+        require(group.get("filter") == GROKBOT_FILTER, f"{name} node ordering changed")
+        require(group.get("empty-fallback") == "REJECT", f"{name} must reject an empty pool")
+        require(group.get("url") == url, f"{name} url must be {url}")
+        require(group.get("expected-status") == status, f"{name} expected-status changed")
+        require(group.get("interval") == 300, f"{name} interval must be 300")
+        require(group.get("timeout") == 8000, f"{name} timeout must be 8000")
+        require(group.get("lazy") is False, f"{name} must not be lazy")
+        require(group.get("max-failed-times") == 3, f"{name} max-failed-times must be 3")
     for name in ("GROKBOT-US", "GROKBOT-SG", "GROKBOT-JP"):
         subgroup = groups.get(name)
         require(isinstance(subgroup, dict), f"missing proxy group {name}")
@@ -711,7 +751,7 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
 
     for rule in GROKBOT_RULES:
         require(rule in rules, f"missing rule {rule}")
-    grokbot_rule_index = min(rules.index(rule) for rule in GROKBOT_RULES)
+    grokbot_rule_index = max(rules.index(rule) for rule in GROKBOT_RULES)
     cn_index = next(
         (i for i, rule in enumerate(rules) if rule.startswith("GEOSITE,cn,")),
         len(rules),
@@ -719,6 +759,20 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
     require(
         grokbot_rule_index < cn_index,
         "GROKBOT rules must precede the GEOSITE,cn direct rule",
+    )
+
+    cursor_rule_index = next(
+        (i for i, rule in enumerate(rules) if rule.startswith("DOMAIN-SUFFIX,") and rule.endswith(",CURSOR")),
+        len(rules),
+    )
+    require(grokbot_rule_index < cursor_rule_index, "GROKBOT rules must precede the CURSOR rules")
+
+    for rule in CURSOR_EXACT_RULES:
+        require(rule in rules, f"missing rule {rule}")
+    cursor_exact_index = max(rules.index(rule) for rule in CURSOR_EXACT_RULES)
+    require(
+        cursor_exact_index < cursor_rule_index,
+        "exact api5 DOMAIN rules must precede the CURSOR suffix/broad rules",
     )
 
     for rule in GPT_RULES:
@@ -874,6 +928,8 @@ __all__ = [
     "ARK_RULE",
     "CODEBUDDY_RULE",
     "CONTROLLER_PORT",
+    "CURSOR_EXACT_RULES",
+    "CURSOR_PROBES",
     "CURSOR_RULES",
     "DNS_PORT",
     "FAKE_IP_RANGE",
@@ -882,7 +938,6 @@ __all__ = [
     "GPT_MEMBERS",
     "GPT_RULES",
     "GPT_URL",
-    "GROKBOT_MEMBERS",
     "GROKBOT_RULES",
     "GROKBOT_URL",
     "JINRITEMAI_RULE",

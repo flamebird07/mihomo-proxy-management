@@ -103,7 +103,9 @@ def test_install_is_idempotent(tmp_path):
     assert open(ctx.layout.plist, "rb").read() == first_plist
 
 
-def test_install_fails_closed_when_cursor_has_no_region_node(tmp_path):
+def test_install_allows_other_region_only_pools_and_fails_closed_when_empty(tmp_path):
+    """CURSOR orders US -> JP -> other via the same per-endpoint probe, so an
+    other-region-only pool installs; only a truly empty pool is fatal."""
     ctx = make_context(tmp_path)
 
     def converter(_url, destination):
@@ -113,8 +115,22 @@ def test_install_fails_closed_when_cursor_has_no_region_node(tmp_path):
         return ["香港-01"]
 
     prepare_install(ctx, converter=converter)
+    result = lifecycle.install(ctx, quiet=True, skip_start=True)
+    assert result.status == "OK"
+
+    empty_root = tmp_path / "empty-pool"
+    empty_root.mkdir()
+    ctx_empty = make_context(empty_root)
+
+    def empty_converter(_url, destination):
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+        with open(destination, "w", encoding="utf-8") as handle:
+            handle.write("proxies: []\n")
+        return []
+
+    prepare_install(ctx_empty, converter=empty_converter)
     with pytest.raises(FailClosed):
-        lifecycle.install(ctx, quiet=True, skip_start=True)
+        lifecycle.install(ctx_empty, quiet=True, skip_start=True)
 
 
 def test_install_no_start_leaves_service_disabled(tmp_path):

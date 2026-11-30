@@ -147,7 +147,7 @@ def test_audit_rejects_mixed_mode_with_fake_ip():
 def test_audit_rejects_a_drifted_region_filter():
     document = yaml.safe_load(_render("tun"))
     for group in document["proxy-groups"]:
-        if group["name"] == "CURSOR-US":
+        if group["name"] == "CODEBUDDY-HK":
             group["filter"] = "(?i)usa"
     broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
     with pytest.raises(config.RenderError):
@@ -172,15 +172,23 @@ def test_template_has_no_inline_nodes():
             assert member in valid, f"group {group['name']} references unknown {member}"
 
 
-def test_policy_fails_closed_when_cursor_has_no_region_node():
+def test_policy_fails_closed_only_on_an_empty_pool():
     with pytest.raises(FailClosed):
-        policy.enforce(["香港-01", "新加坡-01"])
+        policy.enforce([])
+
+
+def test_policy_allows_other_region_nodes_for_cursor():
+    """US -> JP -> other: a pool of only other-region nodes is eligible."""
+    report = policy.enforce(["德国-01", "HK-02"])
+    assert report.ok is True
+    assert report.cursor == {"US": 0, "JP": 0, "OTHER": 2}
+    assert any("no US/JP node" in warning for warning in report.warnings)
 
 
 def test_policy_warns_but_allows_missing_codebuddy_regions():
     report = policy.enforce(["美国-01", "日本-01"])
     assert report.ok is True
-    assert report.cursor == {"US": 1, "JP": 1}
+    assert report.cursor == {"US": 1, "JP": 1, "OTHER": 0}
     assert report.codebuddy["HK"] == 0
     assert any("CODEBUDDY-HK" in warning for warning in report.warnings)
 
@@ -328,19 +336,21 @@ def test_us_fast_is_fallback_strict():
     assert "tolerance" not in us_fast
 
 
-def test_grokbot_group_falls_back_to_auto_foreign_never_direct():
-    """x.ai/grok.com must never degrade to direct: AUTO-FOREIGN is the last member."""
+def test_grokbot_groups_use_individual_nodes_and_service_probes():
     document = yaml.safe_load(_render("tun"))
     groups = {group["name"]: group for group in document["proxy-groups"]}
-    grokbot = groups["GROKBOT"]
-    assert grokbot["type"] == "fallback"
-    assert grokbot["proxies"] == ["GROKBOT-US", "GROKBOT-SG", "GROKBOT-JP", "AUTO-FOREIGN"]
-    assert grokbot["url"] == "https://grok.com/cdn-cgi/trace"
-    assert grokbot["expected-status"] == 200
-    assert grokbot["interval"] == 300
-    assert grokbot["timeout"] == 8000
-    assert grokbot["lazy"] is False
-    assert grokbot["max-failed-times"] == 3
+    for name, (url, status) in config.GROKBOT_PROBES.items():
+        group = groups[name]
+        assert group["type"] == "fallback"
+        assert "proxies" not in group
+        assert group["use"] == ["subscription"]
+        assert group["filter"] == config.GROKBOT_FILTER
+        assert group["empty-fallback"] == "REJECT"
+        assert (group["url"], group["expected-status"]) == (url, status)
+        assert group["interval"] == 300
+        assert group["timeout"] == 8000
+        assert group["lazy"] is False
+        assert group["max-failed-times"] == 3
     for name, region in (("GROKBOT-US", "US"), ("GROKBOT-SG", "SG"), ("GROKBOT-JP", "JP")):
         group = groups[name]
         assert group["type"] == "fallback"
@@ -355,15 +365,102 @@ def test_grokbot_group_falls_back_to_auto_foreign_never_direct():
     assert "GROKBOT" in groups["GLOBAL"]["proxies"]
 
     rules = document["rules"]
-    assert "DOMAIN-SUFFIX,x.ai,GROKBOT" in rules
-    assert "DOMAIN-SUFFIX,grok.com,GROKBOT" in rules
-    assert "DOMAIN-SUFFIX,x.ai,US-FAST" not in rules
-    assert "DOMAIN-SUFFIX,grok.com,US-FAST" not in rules
-    grok_index = min(
-        rules.index("DOMAIN-SUFFIX,x.ai,GROKBOT"),
-        rules.index("DOMAIN-SUFFIX,grok.com,GROKBOT"),
+    for rule in config.GROKBOT_RULES:
+        assert rules.index(rule) < rules.index("DOMAIN-SUFFIX,cursor.com,CURSOR")
+
+
+def test_cursor_groups_are_per_node_endpoint_orchestrated():
+    """CURSOR: US -> JP -> other, per-endpoint probes, empty pool -> REJECT."""
+    document = yaml.safe_load(_render("tun"))
+    groups = {group["name"]: group for group in document["proxy-groups"]}
+    assert "CURSOR-US" not in groups and "CURSOR-JP" not in groups
+    for name, (url, status, interval) in config.CURSOR_PROBES.items():
+        group = groups[name]
+        assert group["type"] == "fallback"
+        assert "proxies" not in group
+        assert group["use"] == ["subscription"]
+        assert group["filter"] == policy.CURSOR_ORDER_FILTER
+        assert group["empty-fallback"] == "REJECT"
+        assert (group["url"], group["expected-status"], group["interval"]) == (url, status, interval)
+        assert group["timeout"] == 8000
+        assert group["lazy"] is False
+        assert group["max-failed-times"] == 3
+
+    rules = document["rules"]
+    for rule in config.CURSOR_EXACT_RULES:
+        assert rule in rules
+        assert rules.index(rule) < rules.index("DOMAIN-SUFFIX,cursor.sh,CURSOR")
+        assert rules.index(rule) < rules.index("DOMAIN-SUFFIX,cursor.com,CURSOR")
+    # GROKBOT backends keep priority over the cursor suffix rules
+    for rule in ("DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP", "DOMAIN,api.origin.cursor.com,GROKBOT-ORIGIN"):
+        assert rules.index(rule) < rules.index("DOMAIN-SUFFIX,cursor.com,CURSOR")
+    # the bare api5 apex measured NXDOMAIN -> no suffix rule
+    assert "DOMAIN-SUFFIX,api5.cursor.sh,CURSOR-API5" not in rules
+
+
+def test_cursor_groups_never_contain_direct():
+    document = yaml.safe_load(_render("tun"))
+    for group in document["proxy-groups"]:
+        if group["name"] in config.CURSOR_PROBES:
+            assert "DIRECT" not in (group.get("proxies") or [])
+            assert "DIRECT" not in (group.get("use") or [])
+
+
+def test_cursor_audit_rejects_drift():
+    document = yaml.safe_load(_render("tun"))
+    cursor = next(g for g in document["proxy-groups"] if g["name"] == "CURSOR")
+    cursor["filter"] = policy.CURSOR_REGIONS["US"]  # lost the JP/other buckets
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    cursor = next(g for g in document["proxy-groups"] if g["name"] == "CURSOR")
+    del cursor["empty-fallback"]  # empty pool must never fall through
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    cursor = next(g for g in document["proxy-groups"] if g["name"] == "CURSOR")
+    cursor["proxies"] = ["DIRECT"]
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    document["rules"] = [
+        rule for rule in document["rules"]
+        if rule != "DOMAIN,agentn.global.api5.cursor.sh,CURSOR-AGENTN"
+    ]
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError):
+        config.audit(broken, mode="tun")
+
+
+def test_cursor_source_combinations_valid_nodes_and_supplement():
+    """node-valid / subscription / enabled source1-local, deduplicated."""
+    document = yaml.safe_load(_render_valid("tun"))
+    groups = {group["name"]: group for group in document["proxy-groups"]}
+    for name in config.CURSOR_PROBES:
+        assert groups[name]["use"] == [config.VALID_PROVIDER_NAME, "subscription"]
+
+    text = config.render(
+        _template(),
+        secret=SECRET,
+        subscription_url=URL,
+        interval_minutes=30,
+        mode="tun",
+        valid_nodes=True,
+        source1_supplement_path="./providers/source1.yaml",
     )
-    assert grok_index < rules.index("GEOSITE,cn,DIRECT")
+    document = yaml.safe_load(text)
+    groups = {group["name"]: group for group in document["proxy-groups"]}
+    for name in config.CURSOR_PROBES:
+        use = groups[name]["use"]
+        assert use == [config.VALID_PROVIDER_NAME, "subscription", "source1-local"]
+        assert len(use) == len(set(use)), "provider list must be deduplicated"
+        assert "DIRECT" not in use
 
 
 def _render_valid(mode: str = "tun") -> str:
@@ -396,6 +493,9 @@ def test_valid_nodes_mode_switches_gpt_and_us_fast_to_the_valid_pool():
     assert us_fast["type"] == "fallback"
     assert us_fast["use"] == [config.VALID_PROVIDER_NAME]
     assert us_fast["filter"] == config.US_FILTER, "the strict US filter is unchanged"
+
+    for name in config.GROKBOT_PROBES:
+        assert groups[name]["use"] == [config.VALID_PROVIDER_NAME, "subscription"]
 
     # the region subgroups keep drawing from the subscription pool
     for name in ("GPT-US", "GPT-SG", "GPT-JP"):
@@ -444,7 +544,7 @@ def test_grokbot_audit_rejects_drift():
 
     document = yaml.safe_load(_render("tun"))
     document["rules"] = [
-        rule for rule in document["rules"] if rule != "DOMAIN-SUFFIX,x.ai,GROKBOT"
+        rule for rule in document["rules"] if rule != "DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP"
     ]
     broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
     with pytest.raises(config.RenderError):
@@ -459,7 +559,7 @@ def test_grokbot_audit_rejects_drift():
 
 
 def test_policy_warns_when_grokbot_regions_match_nothing():
-    """An empty GROKBOT region pool is a warning (AUTO-FOREIGN still covers it)."""
+    """An empty GROKBOT region pool is a warning (other regions are eligible)."""
     # US/JP keep CURSOR satisfied; only the SG pool is empty here.
     report = policy.evaluate(["香港-01", "HK-02", "美国-01", "日本-01"])
     assert not report.errors

@@ -68,8 +68,9 @@ def test_groups_counts_region_matches_and_reports_alive_state(tmp_path):
     assert rows["GROKBOT"]["alive"] is True
     # provider-backed groups carry no literal member list
     assert rows["GROKBOT-US"]["proxies"] == []
-    # parent groups report their member liveness
-    assert rows["GROKBOT"]["members_alive"]["AUTO-FOREIGN"] is True
+    # The ordered filters also match the two Hong Kong nodes.
+    assert rows["GROKBOT"]["matched_nodes"] == 5
+    assert rows["GROKBOT-DESKTOP"]["matched_nodes"] == 5
     assert not [warning for warning in report.warnings if "GROKBOT" in warning]
 
 

@@ -21,8 +21,8 @@ Debian 12, systemd - see `docs/LINUX.md`) are supported; other platforms are bes
 - 运行时下载 mihomo / wintun / Geo 数据，无需把二进制提交进 git
 - 自动注册计划任务，开机自启 + 崩溃自动重启
 - TUN 模式透明代理，无需配置系统代理
-- 内置 `AUTO-FOREIGN` / `US-FAST` / `GROKBOT`（x.ai/grok.com 专用，US→SG→JP→AUTO-FOREIGN
-  兜底，绝不禁用为直连）/ `VIETNAM` / `GLOBAL` 智能分组
+- Grok Bot 连通性是首要验收项。桌面后端、Grok 网页和 xAI API 按各自端点逐节点测活，依次尝试美国、新加坡、日本和其他地区。
+- 内置 `AUTO-FOREIGN`、`US-FAST`、`VIETNAM` 和 `GLOBAL` 代理组。
 - 订阅转换脚本 `scripts/convert_sub.py`：支持 ss / trojan / vless / tuic / **anytls** / **hysteria2**；AnyTLS 按 mihomo 原生 `type: anytls`（`password`/`sni`/`client-fingerprint`）原样保留，**不伪装成 vless**
 - `start / stop / restart / status / test / update-subscription / uninstall` 一套脚本
 
