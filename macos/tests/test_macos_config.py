@@ -372,28 +372,33 @@ def test_grokbot_groups_use_individual_nodes_and_service_probes():
         assert rules.index(rule) < rules.index("DOMAIN-SUFFIX,cursor.com,CURSOR")
 
 
-def test_cursor_groups_are_per_node_endpoint_orchestrated():
-    """CURSOR: US -> JP -> other, per-endpoint probes, empty pool -> REJECT."""
+def test_cursor_groups_use_hidden_region_leaves_and_provider_owned_probes():
+    """Visible Cursor selectors expose only fail-closed regional leaves."""
     document = yaml.safe_load(_render("tun"))
     groups = {group["name"]: group for group in document["proxy-groups"]}
     providers = document["proxy-providers"]
-    assert "CURSOR-US" not in groups and "CURSOR-JP" not in groups
     for name, (url, status, interval) in config.CURSOR_PROBES.items():
         group = groups[name]
         provider_name, _file = config.CURSOR_PROVIDERS[name]
-        # url-test, not fallback: an unprobed node has ``alive=true`` and a
-        # latency sentinel of 0xffff, so a fallback would dial it before the
-        # first probe; a url-test only ever picks a measured-faster node and
-        # otherwise keeps REJECT (the leading member).
-        assert group["type"] == "url-test"
-        assert group["proxies"] == ["REJECT"], "all-dead pool must fall back to REJECT"
-        # Each endpoint owns a dedicated provider: the probe cadence, timeout
-        # and API5 URL can never be borrowed from another endpoint's ticker.
-        assert group["use"] == [provider_name]
+        leaves = [f"{name}-US", f"{name}-JP", f"{name}-OTHER"]
+        assert group["type"] == "fallback"
+        assert group["proxies"] == ["REJECT", *leaves]
+        assert "use" not in group
         for key in ("filter", "url", "expected-status", "interval", "timeout", "lazy"):
             assert key not in group
         assert group["empty-fallback"] == "REJECT"
-        assert group["max-failed-times"] == 3
+        for leaf, region in zip(leaves, ("US", "JP", "OTHER")):
+            regional = groups[leaf]
+            assert regional["type"] == "url-test"
+            assert regional["hidden"] is True
+            assert regional["proxies"] == ["REJECT"]
+            assert regional["empty-fallback"] == "REJECT"
+            assert regional["use"] == [provider_name]
+            assert regional["filter"] == (config.REGION_FILTERS[region] if region != "OTHER" else config.CURSOR_OTHER_FILTER)
+            if region == "OTHER":
+                assert regional["exclude-filter"] == config.CURSOR_OTHER_EXCLUDE
+            else:
+                assert "exclude-filter" not in regional
         provider = providers[provider_name]
         assert provider["type"] == "http"
         assert provider["url"] == URL
@@ -428,15 +433,31 @@ def test_cursor_groups_are_per_node_endpoint_orchestrated():
 def test_cursor_groups_never_contain_direct():
     document = yaml.safe_load(_render("tun"))
     for group in document["proxy-groups"]:
-        if group["name"] in config.CURSOR_PROBES:
+        if group["name"] in config.CURSOR_PROBES or any(group["name"] == f"{n}-{r}" for n in config.CURSOR_PROBES for r in ("US", "JP", "OTHER")):
             assert "DIRECT" not in (group.get("proxies") or [])
             assert "DIRECT" not in (group.get("use") or [])
+
+
+def test_cursor_region_priority_and_unknown_history_fail_closed():
+    document = yaml.safe_load(_render("tun"))
+    groups = {group["name"]: group for group in document["proxy-groups"]}
+    parent = groups["CURSOR"]
+    # The leaves are url-test gates: no measured delay means none can replace
+    # the leading REJECT. With eligible leaves, the fallback order wins even
+    # when JP/OTHER report lower delays.
+    assert parent["proxies"] == ["REJECT", "CURSOR-US", "CURSOR-JP", "CURSOR-OTHER"]
+    assert all(groups[name]["type"] == "url-test" for name in parent["proxies"][1:])
+    assert all(groups[name]["proxies"] == ["REJECT"] for name in parent["proxies"][1:])
+    measured = {"CURSOR-US": 240, "CURSOR-JP": 80, "CURSOR-OTHER": 15}
+    assert next((name for name in parent["proxies"][1:] if name in measured), "REJECT") == "CURSOR-US"
+    measured.clear()
+    assert next((name for name in parent["proxies"][1:] if name in measured), "REJECT") == "REJECT"
 
 
 def test_cursor_audit_rejects_drift():
     document = yaml.safe_load(_render("tun"))
     cursor = next(g for g in document["proxy-groups"] if g["name"] == "CURSOR")
-    cursor["filter"] = policy.CURSOR_REGIONS["US"]  # lost the JP/other buckets
+    cursor["proxies"] = ["REJECT", "CURSOR-US"]  # lost the JP/other buckets
     broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
     with pytest.raises(config.RenderError):
         config.audit(broken, mode="tun")
@@ -471,8 +492,9 @@ def test_cursor_source_combinations_valid_nodes_and_supplement():
     groups = {group["name"]: group for group in document["proxy-groups"]}
     for name in config.CURSOR_PROBES:
         provider_name, _file = config.CURSOR_PROVIDERS[name]
-        assert groups[name]["use"] == [provider_name]
-        assert "DIRECT" not in groups[name]["use"]
+        assert groups[name]["proxies"] == ["REJECT", f"{name}-US", f"{name}-JP", f"{name}-OTHER"]
+        for region in ("US", "JP", "OTHER"):
+            assert groups[f"{name}-{region}"]["use"] == [provider_name]
 
     text = config.render(
         _template(),
@@ -486,7 +508,7 @@ def test_cursor_source_combinations_valid_nodes_and_supplement():
     document = yaml.safe_load(text)
     groups = {group["name"]: group for group in document["proxy-groups"]}
     for name in config.CURSOR_PROBES:
-        use = groups[name]["use"]
+        use = groups[f"{name}-US"]["use"]
         assert use == [config.CURSOR_PROVIDERS[name][0]]
         assert len(use) == len(set(use)), "provider list must be deduplicated"
         assert "DIRECT" not in use

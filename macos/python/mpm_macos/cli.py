@@ -289,10 +289,91 @@ REPORT_STATUSES = frozenset(
 
 
 def _projected_strings(items) -> list[str]:
-    out: list[str] = []
+    # Reports may contain exception text from launchctl or FailClosed. Since
+    # arbitrary short text is not classifiable as a secret, only fixed public
+    # messages cross this boundary; unknown strings become a constant marker.
+    known = {
+        "install finished but the core could not be started",
+        "rollback incomplete; run `mpm-switch nextin`",
+        "privileged switch failed; Nextin was not touched by the user phase",
+        "stop did not confirm a stopped and disabled core; not restarting",
+        "stop not confirmed: core may still be running",
+        "controller secret not readable (reason=credentials_unreadable)",
+    }
+    out = []
     for item in items or []:
         if isinstance(item, str):
-            out.append(sanitize(item))
+            cleaned = sanitize(item)
+            out.append(cleaned if cleaned in known else "operation detail withheld")
+    return out
+
+
+def _project_data(raw_data) -> dict:
+    """Project public data through key-specific type and format allowlists."""
+    if not isinstance(raw_data, dict):
+        return {}
+    import re
+
+    out = {}
+    integer_keys = {"alive_count", "provider_nodes", "installed_files", "exit_code", "removed_count"}
+    for key in integer_keys:
+        value = raw_data.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1_000_000:
+            out[key] = value
+    value = raw_data.get("version")
+    if isinstance(value, str) and re.fullmatch(
+        r"(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})", value
+    ):
+        out["version"] = value
+    for key in ("configure", "start", "stop", "health", "state"):
+        value = raw_data.get(key)
+        if isinstance(value, str) and value in REPORT_STATUSES | {"OK", "DEGRADED", "FAILED", "healthy", "unhealthy"}:
+            out[key] = value
+    mode = raw_data.get("mode")
+    if isinstance(mode, str) and mode in {"mixed", "tun", "system", "manual"}:
+        out["mode"] = mode
+    source = raw_data.get("source")
+    if isinstance(source, str) and source in {"snapshot", "controller"}:
+        out["source"] = source
+    for key in ("dry_run",):
+        if isinstance(raw_data.get(key), bool):
+            out[key] = raw_data[key]
+    for key in ("config_sha256",):
+        value = raw_data.get(key)
+        if isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+            out[key] = value
+    health = raw_data.get("health")
+    if isinstance(health, dict):
+        state = health.get("state")
+        if isinstance(state, str) and state in {"OK", "DEGRADED", "FAILED", "INACTIVE"}:
+            out["health"] = {"state": state}
+    rows = raw_data.get("groups")
+    if isinstance(rows, list):
+        safe_rows = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            item = {}
+            name = row.get("name")
+            if isinstance(name, str) and re.fullmatch(r"[A-Z][A-Z0-9-]{0,63}", name):
+                item["name"] = name
+            gtype = row.get("type")
+            if isinstance(gtype, str) and gtype in {"Selector", "URLTest", "Fallback", "LoadBalance"}:
+                item["type"] = gtype
+            now = row.get("now")
+            if now is None:
+                item["now"] = None
+            elif isinstance(now, str) and re.fullmatch(r"member-(?:[1-9]\d{0,3}|\?)", now):
+                item["now"] = now
+            for key in ("alive",):
+                if isinstance(row.get(key), bool):
+                    item[key] = row[key]
+            for key in ("matched_nodes",):
+                value = row.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1_000_000:
+                    item[key] = value
+            safe_rows.append(item)
+        out["groups"] = safe_rows
     return out
 
 
@@ -309,19 +390,10 @@ def project_report(report: lifecycle.Report) -> dict:
     """
     raw = report.to_dict()
     status = report.status if report.status in REPORT_STATUSES else "FAILED"
-    data = raw.get("data")
-    data = dict(data) if isinstance(data, dict) else {}
-    # Controller version is a public field with a strict numeric whitelist;
-    # never forward an arbitrary response string through JSON.
-    if "version" in data:
-        import re
-        value = data.get("version")
-        data["version"] = value if isinstance(value, str) and re.fullmatch(
-            r"(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})", value
-        ) else None
+    data = _project_data(raw.get("data"))
     return {
         "schema_version": raw.get("schema_version"),
-        "command": sanitize(str(raw.get("command") or "")),
+        "command": raw.get("command") if isinstance(raw.get("command"), str) and raw.get("command") in {"install", "configure", "start", "stop", "restart", "uninstall", "health", "status", "probe", "groups", "diagnostics", "switch"} else "unknown",
         "status": status,
         "messages": _projected_strings(raw.get("messages")),
         "warnings": _projected_strings(raw.get("warnings")),

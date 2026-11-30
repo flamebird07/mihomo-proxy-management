@@ -75,6 +75,8 @@ US_FILTER = policy.CURSOR_REGIONS["US"]
 JP_FILTER = policy.CURSOR_REGIONS["JP"]
 SG_FILTER = policy.CODEBUDDY_REGIONS["SG"][1]
 REGION_FILTERS = {"US": US_FILTER, "SG": SG_FILTER, "JP": JP_FILTER}
+CURSOR_OTHER_FILTER = ".*"
+CURSOR_OTHER_EXCLUDE = "`".join((US_FILTER, JP_FILTER))
 
 US_FAST_URL = "https://www.gstatic.com/generate_204"
 AUTO_FOREIGN_URL = "https://www.gstatic.com/generate_204"
@@ -545,36 +547,31 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
         },
     )
 
-    # Fail closed on both an empty *and* a first-probe-unknown CURSOR pool.
-    #
-    # A ``fallback`` group picks the first member whose ``alive`` flag is true
-    # (``adapter/outboundgroup/fallback.go:105``).  mihomo initialises every
-    # proxy with ``alive = true`` and only flips it once a probe has run
-    # (``adapter/adapter.go:286``), so a freshly loaded / hot-reloaded pool is
-    # "alive" before its first health check - a fallback would dial an *unknown*
-    # node.  ``url-test`` instead selects on the measured delay, and an unprobed
-    # node reports the ``0xffff`` sentinel, i.e. never lower than the leading
-    # REJECT, so an unprobed node can never win (``urltest.go:118``).  With the
-    # built-in REJECT prepended as the first static member (``parser.go:183``
-    # prepends the ``proxies:`` compatibility provider) the group therefore
-    # returns REJECT until a real node has a *measured, successful* delay, and
-    # also falls back to ``proxies[0]`` (REJECT) when every member is dead - the
-    # all-dead and unknown cases are both REJECT, never a silent dead dial.
-    #
-    # The US -> JP -> other preference still lives on the dedicated provider's
-    # ``filter`` (applied at parse time); ``url-test`` only reorders nodes that
-    # have already proven alive, so it never reintroduces the ordering bug the
-    # group-level filter caused.
+    # Hidden regional url-test leaves gate unmeasured raw nodes behind REJECT.
+    # The visible parent only sees these leaves and falls through in US, JP,
+    # other order, preserving regional priority regardless of measured delay.
     for group_name, (provider_name, _file) in CURSOR_PROVIDERS.items():
+        leaves = [f"{group_name}-US", f"{group_name}-JP", f"{group_name}-OTHER"]
+        for leaf, region in zip(leaves, ("US", "JP", "OTHER")):
+            payload = {
+                "name": leaf,
+                "type": "url-test",
+                "use": [provider_name],
+                "filter": REGION_FILTERS[region] if region != "OTHER" else CURSOR_OTHER_FILTER,
+                "proxies": [FAIL_CLOSED_MEMBER],
+                "empty-fallback": "REJECT",
+                "hidden": True,
+            }
+            if region == "OTHER":
+                payload["exclude-filter"] = CURSOR_OTHER_EXCLUDE
+            _replace_group(groups, payload)
         _replace_group(
             groups,
             {
                 "name": group_name,
-                "type": "url-test",
-                "use": [provider_name],
-                "proxies": [FAIL_CLOSED_MEMBER],
+                "type": "fallback",
+                "proxies": [FAIL_CLOSED_MEMBER, *leaves],
                 "empty-fallback": "REJECT",
-                "max-failed-times": 3,
             },
         )
 
@@ -1099,19 +1096,11 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         provider_name, _file = CURSOR_PROVIDERS[name]
         group = groups.get(name)
         require(isinstance(group, dict), f"missing proxy group {name}")
-        require(
-            group.get("type") == "url-test",
-            f"{name} must be a url-test group (a fallback would dial an unprobed node)",
-        )
-        require(
-            group.get("proxies") == [FAIL_CLOSED_MEMBER],
-            f"{name} must begin with {FAIL_CLOSED_MEMBER} (all-dead/unknown pool must reject)",
-        )
+        leaves = [f"{name}-US", f"{name}-JP", f"{name}-OTHER"]
+        require(group.get("type") == "fallback", f"{name} must be a region-priority fallback")
+        require(group.get("proxies") == [FAIL_CLOSED_MEMBER, *leaves], f"{name} must begin with REJECT and list regional leaves only")
         require("DIRECT" not in (group.get("proxies") or []), f"{name} must never contain DIRECT")
-        require(
-            group.get("use") == [provider_name],
-            f"{name} must draw from exactly its endpoint provider '{provider_name}'",
-        )
+        require("use" not in group, f"{name} must not expose raw provider nodes")
         require("filter" not in group, f"{name} must not carry a group-level filter")
         for field_name in ("url", "expected-status", "interval", "timeout", "lazy"):
             require(
@@ -1120,7 +1109,20 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
                 "(the endpoint provider owns the probe)",
             )
         require(group.get("empty-fallback") == "REJECT", f"{name} must reject an empty pool")
-        require(group.get("max-failed-times") == 3, f"{name} max-failed-times must be 3")
+        for leaf, region in zip(leaves, ("US", "JP", "OTHER")):
+            leaf_group = groups.get(leaf)
+            require(isinstance(leaf_group, dict), f"missing hidden regional leaf {leaf}")
+            require(leaf_group.get("type") == "url-test", f"{leaf} must be url-test")
+            require(leaf_group.get("hidden") is True, f"{leaf} must be hidden")
+            require(leaf_group.get("use") == [provider_name], f"{leaf} must use only {provider_name}")
+            require(leaf_group.get("proxies") == [FAIL_CLOSED_MEMBER], f"{leaf} must lead with REJECT")
+            require(leaf_group.get("empty-fallback") == "REJECT", f"{leaf} must reject an empty pool")
+            expected_filter = REGION_FILTERS[region] if region != "OTHER" else CURSOR_OTHER_FILTER
+            require(leaf_group.get("filter") == expected_filter, f"{leaf} region filter drifted")
+            if region == "OTHER":
+                require(leaf_group.get("exclude-filter") == CURSOR_OTHER_EXCLUDE, f"{leaf} must exclude US and JP")
+            else:
+                require("exclude-filter" not in leaf_group, f"{leaf} must not exclude another region")
 
         cursor = declared.get(provider_name)
         require(isinstance(cursor, dict), f"missing cursor provider '{provider_name}'")
@@ -1347,8 +1349,8 @@ def group_specs(text: str) -> list[dict[str, Any]]:
     nothing.  ``uses_provider`` marks the groups using the main subscription whose
     ``filter`` decides which region pool they draw from.  ``filter`` is the
     effective membership filter: the group's own filter when it has one, else
-    the ordered filter of its (single) provider - the CURSOR groups order nodes
-    on the provider, never on the group.
+    the ordered filter of its (single) provider. CURSOR routing uses hidden
+    region leaves, so its visible parent groups do not consume providers.
     """
     yaml = _yaml()
     document = yaml.safe_load(text)

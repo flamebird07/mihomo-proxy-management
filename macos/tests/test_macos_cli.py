@@ -160,7 +160,7 @@ _PROJECTION_KEYS = {"schema_version", "command", "status", "messages", "warnings
 
 def test_projected_strings_drops_non_string_entries():
     # The egress guard must never emit a non-string (reprs can leak internals).
-    assert cli._projected_strings(["a", 123, None, {"x": 1}, "b"]) == ["a", "b"]
+    assert cli._projected_strings(["a", 123, None, {"x": 1}, "b"]) == ["operation detail withheld", "operation detail withheld"]
 
 
 def test_project_report_is_a_fixed_whitelist():
@@ -173,8 +173,8 @@ def test_project_report_is_a_fixed_whitelist():
 
     assert set(projection) == _PROJECTION_KEYS
     assert projection["command"] == "health"
-    assert projection["messages"] == ["provider ok"]
-    assert projection["warnings"] == ["TUN unavailable"]
+    assert projection["messages"] == ["operation detail withheld"]
+    assert projection["warnings"] == ["operation detail withheld"]
     assert projection["status"] == "OK"
     assert projection["data"] == {"alive_count": 2}
 
@@ -188,6 +188,30 @@ def test_project_report_drops_non_dict_data():
     report = lifecycle.Report(command="health")
     report.data = ["not", "a", "dict"]
     assert cli.project_report(report)["data"] == {}
+
+
+def test_project_report_withholds_synthetic_text_from_all_data_and_warning_fields(tmp_path):
+    marker = "SYNTHETIC-SECRET-731"
+    report = lifecycle.Report(command="health", status="DEGRADED")
+    report.warn(marker)
+    report.data = {
+        "version": marker,
+        "reason": marker,
+        "readiness": marker,
+        "unknown": marker,
+        "alive_count": marker,
+    }
+    projection = cli.project_report(report)
+    serialized = json.dumps(projection) + "".join(projection["warnings"])
+    assert marker not in serialized
+    assert projection["warnings"] == ["operation detail withheld"]
+    assert projection["data"] == {}
+
+
+def test_project_data_keeps_only_typed_known_fields():
+    assert cli._project_data({"alive_count": 3, "version": "1.19.34", "mode": "tun", "reason": "synthetic"}) == {
+        "alive_count": 3, "version": "1.19.34", "mode": "tun"
+    }
 
 
 def test_text_and_json_egress_share_one_projection(tmp_path):
@@ -212,9 +236,9 @@ def test_text_and_json_egress_share_one_projection(tmp_path):
 
     assert set(payload) == _PROJECTION_KEYS
     assert payload["status"] == "DEGRADED"
-    assert payload["messages"] == ["provider ok"]
-    assert payload["warnings"] == ["TUN unavailable: utun missing"]
+    assert payload["messages"] == ["operation detail withheld"]
+    assert payload["warnings"] == ["operation detail withheld"]
     # The text path exposes exactly what the JSON path did.
-    assert "provider ok" in text_out
-    assert "TUN unavailable: utun missing" in text_err
+    assert "operation detail withheld" in text_out
+    assert "operation detail withheld" in text_err
     assert "STATUS: DEGRADED" in text_out
