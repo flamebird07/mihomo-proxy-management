@@ -61,6 +61,21 @@ def test_parse_not_found():
     assert state.running is False
 
 
+def test_parse_macos_bad_request_missing_response():
+    state = launchdctl.parse_print(
+        f'Bad request.\nCould not find service "{LABEL}" in domain for system',
+        returncode=113,
+    )
+    assert state.loaded is False
+
+
+def test_parse_print_supports_user_domain():
+    response = RUNNING.replace(f"system/{LABEL}", f"user/501/{LABEL}")
+    assert launchdctl.parse_print(response, domain="user/501").running is True
+    missing = f'Could not find service "{LABEL}" in domain for user/501'
+    assert launchdctl.parse_print(missing, domain="user/501", returncode=113).loaded is False
+
+
 def test_parse_nonzero_exit_is_not_loaded():
     with pytest.raises(Exception, match="launchctl print failed"):
         launchdctl.parse_print(RUNNING, returncode=1)
@@ -77,6 +92,13 @@ def test_parse_print_rejects_ambiguous_missing_responses(text, label, code):
     with pytest.raises(FailClosed):
         launchdctl.parse_print(text, label=label, returncode=code)
 
+
+
+
+def test_parse_print_rejects_wrong_header_before_expected_block():
+    mixed = f"gui/501/{LABEL} = {{\n\tstate = running\n}}\n" + RUNNING
+    with pytest.raises(FailClosed):
+        launchdctl.parse_print(mixed, domain="system", returncode=0)
 
 def _launchd(executor, *, attempts=3):
     return launchdctl.Launchd(
@@ -120,6 +142,27 @@ def test_bootout_targets_the_fixed_label():
     assert call.argv == ["launchctl", "bootout", f"system/{LABEL}"]
     assert harness.loaded is False
 
+
+
+def test_bootout_disappearance_race_uses_non_default_domain():
+    executor = FakeExecutor()
+    calls = {"print": 0}
+
+    def print_state(_argv):
+        calls["print"] += 1
+        if calls["print"] == 1:
+            return (0, RUNNING.replace(f"system/{LABEL}", f"user/501/{LABEL}"), "")
+        return (113, f'Could not find service "{LABEL}" in domain for user/501', "")
+
+    executor.set(f"launchctl print user/501/{LABEL}", print_state)
+    executor.set(f"launchctl bootout user/501/{LABEL}", (113, f'Could not find service "{LABEL}" in domain for user/501', ""))
+    service = launchdctl.Launchd(executor, domain="user/501", plist=PLIST,
+                                 sleeper=lambda _s: None, attempts=1, interval=0)
+    service.bootout()
+    call = executor.find("launchctl", "bootout")
+    assert call is not None
+    assert call.argv == ["launchctl", "bootout", f"user/501/{LABEL}"]
+    assert calls["print"] == 1
 
 def test_bootout_is_idempotent_when_not_loaded():
     executor = FakeExecutor()

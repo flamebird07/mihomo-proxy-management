@@ -108,6 +108,8 @@ CURSOR_PROBES = {
     # agentn URL made CURSOR-API5 share (and mask) AGENTN's test state.
     "CURSOR-API5": ("https://agentn.global.api5.cursor.sh/?mpm=api5", 200, 60),
 }
+
+
 CURSOR_EXACT_RULES = (
     "DOMAIN,agentn.global.api5.cursor.sh,CURSOR-AGENTN",
     "DOMAIN,api5.cursor.sh,CURSOR-API5",
@@ -547,15 +549,15 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
         },
     )
 
-    # Hidden regional url-test leaves gate unmeasured raw nodes behind REJECT.
-    # The visible parent only sees these leaves and falls through in US, JP,
-    # other order, preserving regional priority regardless of measured delay.
+    # Fixed Mihomo v1.19.34 groups use provider health state and choose
+    # US -> JP -> OTHER after probes converge. YAML cannot enforce a first
+    # probe barrier or same-request cross-group retries after a dial failure.
     for group_name, (provider_name, _file) in CURSOR_PROVIDERS.items():
         leaves = [f"{group_name}-US", f"{group_name}-JP", f"{group_name}-OTHER"]
         for leaf, region in zip(leaves, ("US", "JP", "OTHER")):
             payload = {
                 "name": leaf,
-                "type": "url-test",
+                "type": "fallback",
                 "use": [provider_name],
                 "filter": REGION_FILTERS[region] if region != "OTHER" else CURSOR_OTHER_FILTER,
                 "proxies": [FAIL_CLOSED_MEMBER],
@@ -726,9 +728,15 @@ def _cursor_suffix_domains() -> tuple[str, ...]:
     return tuple(domains)
 
 
+_PROTECTED_SUFFIX_TARGETS = {"chatgpt.com": "GPT", "openai.com": "GPT", "tiktok.com": "VIETNAM", "jinritemai.com": "DIRECT", "google.com": "PROXY"}
+
+
 def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -> None:
     """Kernel-semantics rule audit: allowlists, targets and first-match order."""
     geoip_tags: list[str] = []
+    # Policy anchors are keyed by normalized matcher identity.  Replacing a
+    # protected rule in place must not make the policy appear intact.
+    protected_exact = {("GEOSITE", "google"): "PROXY"}
     geosite_cn = 0
     targets = set(groups) | {"DIRECT", FAIL_CLOSED_MEMBER}
     for index, rule in enumerate(rules):
@@ -759,6 +767,9 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
         if head == "MATCH":
             require(target == "PROXY", "the final MATCH rule must target PROXY")
         value = parts[1].lower() if len(parts) > 1 else ""
+        if (head, value) in protected_exact:
+            require(parts[2] == protected_exact[(head, value)],
+                    f"rules[{index}] protected {head},{value} target changed")
         if head == "GEOSITE":
             require(
                 value in GEOSITE_TAGS,
@@ -774,7 +785,7 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
                     f"rules[{index}] GEOSITE,{value} must route DIRECT",
                 )
             if value == "google":
-                require(target != "DIRECT", f"rules[{index}] GEOSITE,google may not route DIRECT")
+                require(parts[2] != "DIRECT", f"rules[{index}] GEOSITE,google may not route DIRECT")
             if value == "cn":
                 geosite_cn += 1
         elif head == "GEOIP":
@@ -790,6 +801,12 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
                 f"rules[{index}] exact DOMAIN is outside the measured allowlist ({value})",
             )
         elif head == "DOMAIN-SUFFIX":
+            for protected_domain, protected_target in _PROTECTED_SUFFIX_TARGETS.items():
+                overlaps = (value == protected_domain or value.endswith("." + protected_domain)
+                            or protected_domain.endswith("." + value))
+                if overlaps:
+                    require(target == protected_target,
+                            f"rules[{index}] overlaps protected {protected_domain} and must target {protected_target}")
             if value == "chatgpt.com":
                 require(target == "GPT", f"rules[{index}] {value} must route GPT")
             if value == "tiktok.com":
@@ -951,6 +968,28 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         if positions:
             require(protected in rules and rules.index(protected) < min(positions),
                     f"{protected} must precede shadowing GEOSITE,{category} rules")
+    for category, target in (("openai", "GPT"), ("tiktok", "VIETNAM"), ("google", "PROXY")):
+        positions = [i for i, rule in enumerate(rules)
+                     if len(_rule_parts(rule)) >= 3
+                     and _rule_parts(rule)[0].strip().upper() == "GEOSITE"
+                     and _rule_parts(rule)[1].strip().lower() == category]
+        require(bool(positions), f"missing normalized policy anchor GEOSITE,{category},{target}")
+        first_parts = _rule_parts(rules[min(positions)])
+        require(first_parts[2] == target,
+                f"first GEOSITE,{category} rule must target {target}")
+    for domain, target in _PROTECTED_SUFFIX_TARGETS.items():
+        canonical = f"DOMAIN-SUFFIX,{domain},{target}"
+        positions = [i for i, rule in enumerate(rules)
+                     if len(_rule_parts(rule)) >= 3
+                     and _rule_parts(rule)[0].upper() == "DOMAIN-SUFFIX"
+                     and (lambda value: value == domain or value.endswith("." + domain)
+                          or domain.endswith("." + value))(_rule_parts(rule)[1].lower())]
+        if domain != "google.com":
+            require(any(len(_rule_parts(rule)) >= 3
+                        and _rule_parts(rule)[0].upper() == "DOMAIN-SUFFIX"
+                        and _rule_parts(rule)[1].lower() == domain
+                        and _rule_parts(rule)[2] == target for rule in rules),
+                    f"missing protected suffix anchor {canonical}")
     for host in _CURSOR_SAMPLE_HOSTS:
         found = _first_domain_rule(rules, host)
         require(found is not None, f"{host} must match a rule")
@@ -1138,7 +1177,7 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         for leaf, region in zip(leaves, ("US", "JP", "OTHER")):
             leaf_group = groups.get(leaf)
             require(isinstance(leaf_group, dict), f"missing hidden regional leaf {leaf}")
-            require(leaf_group.get("type") == "url-test", f"{leaf} must be url-test")
+            require(leaf_group.get("type") == "fallback", f"{leaf} must be fallback")
             require(leaf_group.get("hidden") is True, f"{leaf} must be hidden")
             require(leaf_group.get("url") == url, f"{leaf} probe URL drifted")
             require(leaf_group.get("expected-status") == status, f"{leaf} probe status drifted")
@@ -1407,15 +1446,17 @@ def group_specs(text: str) -> list[dict[str, Any]]:
         uses = [str(item) for item in group.get("use") or []]
         if isinstance(group.get("filter"), str):
             effective_filter = group["filter"]
-        elif len(uses) == 1:
-            effective_filter = provider_filters.get(uses[0])
+        elif uses and all(use in provider_filters for use in uses):
+            effective_filter = "`".join(provider_filters[use] for use in uses)
         else:
             effective_filter = None
         specs.append(
             {
                 "name": group["name"],
                 "type": str(group.get("type", "")),
-                "url": group.get("url") if isinstance(group.get("url"), str) else (provider_urls.get(uses[0]) if len(uses) == 1 else None),
+                "url": group.get("url") if isinstance(group.get("url"), str) and group.get("url") else (next((provider_urls[use] for use in uses if provider_urls.get(use)), "https://www.gstatic.com/generate_204") if uses else ("https://www.gstatic.com/generate_204" if group.get("proxies") else None)),
+                "url_by_provider": {use: provider_urls.get(use, "https://www.gstatic.com/generate_204") for use in uses},
+                "use": uses,
                 "filter": effective_filter,
                 "proxies": [str(item) for item in group.get("proxies") or []],
                 "uses_provider": any(item in declared_providers for item in uses),

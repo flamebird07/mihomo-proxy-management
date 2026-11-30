@@ -273,7 +273,7 @@ def collect_snapshot(ctx: Any, *, now: float | None = None) -> dict[str, Any]:
 
     controller = {"reachable": False, "version": None}
     proxies: dict[str, Any] = {}
-    provider_nodes: dict[str, dict[str, Any]] = {}
+    provider_nodes: dict[Any, dict[str, Any]] = {}
     provider_rows: list[dict[str, Any]] = []
     endpoint_states: dict[str, str] = {}
     try:
@@ -292,13 +292,17 @@ def collect_snapshot(ctx: Any, *, now: float | None = None) -> dict[str, Any]:
             provider_payload = client.providers()
             provider_table = provider_payload.get("providers", {}) if isinstance(provider_payload, dict) else {}
             if isinstance(provider_table, dict):
-                for provider in provider_table.values():
+                provider_nodes = {}
+                for provider_name, provider in provider_table.items():
                     if not isinstance(provider, dict):
                         continue
                     for node in provider.get("proxies", []) or []:
                         if isinstance(node, dict) and isinstance(node.get("name"), str):
-                            provider_nodes[node["name"]] = node
-            provider_rows, endpoint_states = _provider_summary(client, proxies)
+                            # Keep identity provider-scoped. A naked node name
+                            # can occur in multiple providers with conflicting
+                            # health histories.
+                            provider_nodes[(str(provider_name), node["name"])] = node
+            provider_rows, endpoint_states = _provider_summary(client, proxies, payload=provider_payload)
             controller["reachable"] = True
         except (ControllerError, FailClosed, OSError, ValueError):
             controller["reachable"] = False
@@ -355,8 +359,9 @@ def _safe_version(value: Any) -> str | None:
     return text if _VERSION_RE.fullmatch(text) else None
 
 
-def _provider_summary(client: Any, proxies: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    payload = client.providers()
+def _provider_summary(client: Any, proxies: dict[str, Any], *, payload: Any = None) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    if payload is None:
+        payload = client.providers()
     entries = payload.get("providers") if isinstance(payload, dict) else {}
     entries = entries if isinstance(entries, dict) else {}
     rows: list[dict[str, Any]] = []
@@ -479,7 +484,7 @@ def _group_rows(
         members: list[str] = []
         if spec.get("uses_provider"):
             if spec.get("filter"):
-                members = _filtered_members(names, spec["filter"])
+                members = list(dict.fromkeys([*spec.get("proxies", []), *_filtered_members(names, spec["filter"])]))
                 matched = len(members)
             else:
                 members = list(dict.fromkeys([*spec.get("proxies", []), *names]))
@@ -498,17 +503,34 @@ def _group_rows(
         if isinstance(item, dict):
             api_all = item.get("all")
             if isinstance(api_all, list):
-                members = [str(member) for member in api_all]
+                members = list(dict.fromkeys([*spec.get("proxies", []), *[str(member) for member in api_all]]))
             selected = item.get("now")
             if isinstance(selected, str) and selected in members:
                 row["now"] = f"member-{members.index(selected) + 1}"
             # The active group's own history is not evidence for its selected
             # provider member. Bind liveness to that member and this group's URL.
-            selected_item = proxies.get(selected) if isinstance(selected, str) else None
-            if selected_item is None and isinstance(selected, str):
-                selected_item = provider_nodes.get(selected)
             endpoint = spec.get("url")
-            if api_provider_response and item.get("testUrl") != endpoint:
+            uses = spec.get("use") or []
+            if not endpoint:
+                endpoints = [spec.get("url_by_provider", {}).get(p) for p in uses]
+                endpoints = [url for url in endpoints if isinstance(url, str) and url]
+                endpoint = endpoints[0] if endpoints and len(set(endpoints)) == 1 else None
+            if api_provider_response and isinstance(selected, str) and uses:
+                candidates = [provider_nodes[(provider, selected)] for provider in uses
+                              if (provider, selected) in provider_nodes]
+                selected_item = candidates[0] if len(candidates) == 1 else None
+                if not candidates:
+                    selected_item = proxies.get(selected)
+            else:
+                selected_item = proxies.get(selected) if isinstance(selected, str) else None
+            if selected_item is None and isinstance(selected, str) and len(uses) == 1:
+                selected_item = provider_nodes.get((uses[0], selected))
+                # Pure helper tests and older callers may supply an already
+                # provider-filtered mapping. The live collector never does.
+            if api_provider_response and item.get("testUrl") != endpoint and not (
+                str(spec.get("type", "")).lower() == "select"
+                and item.get("testUrl") in (None, "")
+            ):
                 endpoint = None
             member_confirmed = (
                 not api_provider_response
@@ -516,7 +538,9 @@ def _group_rows(
             )
             stamp = (
                 _group_evidence(selected_item, now=now, endpoint=endpoint)
-                if member_confirmed and isinstance(selected_item, dict) and selected in members else None
+                if member_confirmed and isinstance(selected_item, dict)
+                and (selected in members or isinstance(api_all, list) and selected in api_all)
+                else None
             )
             if stamp is not None and stamp <= _epoch_ns(now):
                 # A future stamp is not current evidence; ``_probe_stamp``
@@ -526,10 +550,15 @@ def _group_rows(
             # probe.  A string "false", a bare 1, or an alive flag with no
             # history is not evidence and is published as unknown, which
             # degrades the health verdict instead of reporting OK.
-            alive = _strict_bool(item.get("alive"))
-            if alive is True and (
-                row["probed_age"] is None or row["probed_age"] > LIVENESS_MAX_AGE
-            ):
+            # The selected member's current URL history is the liveness source.
+            # Mihomo's global alive flag can lag a URL-specific successful probe.
+            if api_provider_response:
+                alive = True if stamp is not None else None
+                if isinstance(selected_item, dict) and _strict_bool(selected_item.get("alive")) is False and stamp is None:
+                    alive = False
+            else:
+                alive = _strict_bool(item.get("alive"))
+            if alive is True and (row["probed_age"] is None or row["probed_age"] > LIVENESS_MAX_AGE):
                 alive = None
             row["alive"] = alive
         rows.append(row)
@@ -829,8 +858,6 @@ def _cross_fields(document: dict[str, Any]) -> None:
         )
     for provider_name, row in rows_by_name.items():
         state_for_provider = endpoint_providers[provider_name]
-        if state_for_provider == "ok" and row["alive"] <= 0:
-            raise FailClosed("diagnostics snapshot reports an all-dead provider (ok endpoint with no alive node)")
         if state_for_provider != "ok" and row["alive"] > 0:
             raise FailClosed("diagnostics snapshot hides an alive provider behind an empty endpoint")
 

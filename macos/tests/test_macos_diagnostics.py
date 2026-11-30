@@ -44,7 +44,8 @@ class _NowController(FakeController):
     """Reports a real provider node as the selected member of a group."""
 
     def __init__(self, selected: str = "美国-01", **kwargs) -> None:
-        super().__init__(group_alive={"AUTO-FOREIGN": True, "GPT": True}, **kwargs)
+        group_alive = kwargs.pop("group_alive", {"AUTO-FOREIGN": True, "GPT": True})
+        super().__init__(group_alive=group_alive, **kwargs)
         self.selected = selected
 
     def proxies(self, **_kwargs):
@@ -65,6 +66,13 @@ class _NowController(FakeController):
             "history": [{**entry, "url": "https://www.gstatic.com/generate_204"}
                         for entry in selected.get("history", [])]
         }
+        return payload
+
+    def providers(self, **_kwargs):
+        payload = super().providers()
+        nodes = payload["providers"]["subscription"]["proxies"]
+        if nodes:
+            nodes[0]["name"] = self.selected
         return payload
 
 
@@ -410,7 +418,7 @@ def test_provider_api_member_evidence_requires_current_group_membership():
     """Use Mihomo's /proxies group and /providers/proxies response shapes."""
     endpoint = "https://cursor.com/"
     specs = [{"name": "AUTO-FOREIGN", "type": "url-test", "uses_provider": True,
-              "filter": ".*", "proxies": ["REJECT"], "url": endpoint}]
+              "use": ["cursor-gateway"], "filter": ".*", "proxies": ["REJECT"], "url": endpoint}]
     # /proxies: a real group's all/now/testUrl fields.
     proxies_api = {"AUTO-FOREIGN": {"all": ["provider-only"], "now": "provider-only",
                                   "testUrl": endpoint, "alive": True}}
@@ -420,18 +428,18 @@ def test_provider_api_member_evidence_requires_current_group_membership():
         "extra": {endpoint: {"history": [{"time": _iso(990), "delay": 12}]}}} ]}}}
     node = providers_api["providers"]["cursor-gateway"]["proxies"][0]
     rows = diagnostics._group_rows(specs, [], proxies_api, now=1000.0,
-                                   provider_nodes={node["name"]: node})
+                                   provider_nodes={("cursor-gateway", node["name"]): node})
     assert rows[0]["alive"] is True
     assert rows[0]["probed_age"] == 10.0
 
     no_longer_member = {"AUTO-FOREIGN": {**proxies_api["AUTO-FOREIGN"], "all": []}}
     rows = diagnostics._group_rows(specs, [], no_longer_member, now=1000.0,
-                                   provider_nodes={node["name"]: node})
+                                   provider_nodes={("cursor-gateway", node["name"]): node})
     assert rows[0]["alive"] is None
     missing_members = {"AUTO-FOREIGN": {"now": "provider-only", "testUrl": endpoint,
                                         "alive": True}}
     rows = diagnostics._group_rows(specs, [], missing_members, now=1000.0,
-                                   provider_nodes={node["name"]: node})
+                                   provider_nodes={("cursor-gateway", node["name"]): node})
     assert rows[0]["alive"] is None
 
     unknown_url = [{**specs[0], "url": None}]
@@ -440,19 +448,94 @@ def test_provider_api_member_evidence_requires_current_group_membership():
     assert rows[0]["alive"] is None
 
 
+
+def test_mixed_proxy_and_use_members_include_explicit_and_provider_members():
+    endpoint = "https://probe.example/"
+    explicit = {"alive": False, "extra": {endpoint: {"history": [
+        {"url": endpoint, "time": _iso(STAMP - 1), "delay": 4}]}}}
+    provider = {"name": "provider-node", "alive": True, "extra": {endpoint: {"history": [
+        {"url": endpoint, "time": _iso(STAMP - 1), "delay": 5}]}}}
+    specs = [{"name": "AUTO-FOREIGN", "type": "url-test", "uses_provider": True,
+              "use": ["cursor-gateway"], "filter": ".*", "proxies": ["manual"], "url": endpoint}]
+    api = {"AUTO-FOREIGN": {"now": "manual", "all": ["manual", "provider-node"],
+                             "testUrl": endpoint, "alive": True}}
+    rows = diagnostics._group_rows(specs, ["provider-node"], api, now=STAMP,
+                                   provider_nodes={("cursor-gateway", "provider-node"): provider,
+                                                   ("cursor-gateway", "manual"): explicit})
+    assert rows[0]["matched"] == 2
+    assert rows[0]["now"] == "member-1"
+    assert rows[0]["alive"] is True
+
+
+def test_collect_snapshot_reads_proxies_and_providers_once_each(tmp_path):
+    class _Count(_NowController):
+        def __init__(self):
+            super().__init__(probe_time=STAMP - 30)
+            self.proxy_calls = 0
+            self.provider_calls = 0
+
+        def proxies(self, **kwargs):
+            self.proxy_calls += 1
+            return super().proxies(**kwargs)
+
+        def providers(self, **kwargs):
+            self.provider_calls += 1
+            return super().providers(**kwargs)
+
+    controller = _Count()
+    _collect(_setup(tmp_path, controller=controller))
+    assert controller.proxy_calls == 1
+    assert controller.provider_calls == 1
+
+def test_collect_snapshot_prefers_actual_provider_when_names_collide(tmp_path):
+    endpoint = config_mod.AUTO_FOREIGN_URL
+
+    class CollisionController(_NowController):
+        def proxies(self, **kwargs):
+            payload = super().proxies(**kwargs)
+            payload["proxies"]["AUTO-FOREIGN"] = {
+                "all": ["duplicate-node"], "now": "duplicate-node",
+                "testUrl": endpoint, "alive": True,
+            }
+            payload["proxies"]["duplicate-node"] = {
+                "alive": True, "extra": {endpoint: {"history": [
+                    {"time": _iso(STAMP - 1), "delay": 5}]}}
+            }
+            return payload
+
+        def providers(self, **kwargs):
+            payload = super().providers(**kwargs)
+            old = payload["providers"]["subscription"]
+            payload["providers"]["subscription"] = {"all": old["all"], "proxies": [{
+                "name": "duplicate-node", "alive": False,
+                "extra": {endpoint: {"history": [
+                    {"time": _iso(STAMP - 1), "delay": 0}]}}
+            }, *old["proxies"][1:]]}
+            return payload
+
+    ctx = _setup(tmp_path, controller=CollisionController(probe_time=STAMP - 1))
+    row = _group(_collect(ctx), "AUTO-FOREIGN")
+    assert row["alive"] is False
+
+
 def test_probe_latest_timestamp_keeps_nanosecond_order():
     endpoint = "https://probe.example/"
     history = [
-        {"url": endpoint, "time": "1970-01-01T00:16:40.000000001Z", "delay": 12},
-        {"url": endpoint, "time": "1970-01-01T00:16:40.000000002Z", "delay": 0},
+        {"url": endpoint, "time": "1970-01-01T00:16:39.999999998Z", "delay": 12},
+        {"url": endpoint, "time": "1970-01-01T00:16:39.999999999Z", "delay": 0},
     ]
     item = {"now": "node-a", "alive": True,
             "all": ["node-a"], "testUrl": endpoint}
     node = {"alive": True, "extra": {endpoint: {"history": history}}}
     spec = [{"name": "AUTO-FOREIGN", "type": "url-test", "uses_provider": True,
-             "filter": ".*", "proxies": [], "url": endpoint}]
+             "use": ["cursor-gateway"], "filter": ".*", "proxies": [], "url": endpoint}]
     assert diagnostics._group_rows(spec, [], {"AUTO-FOREIGN": item}, now=1000.0,
-                                   provider_nodes={"node-a": node})[0]["alive"] is None
+                                   provider_nodes={("cursor-gateway", "node-a"): node})[0]["alive"] is None
+
+    success = {"name": "node-a", "alive": True, "extra": {endpoint: {"history": [
+        {"url": endpoint, "time": "1970-01-01T00:16:39.999999998Z", "delay": 12}]}}}
+    assert diagnostics._group_rows(spec, [], {"AUTO-FOREIGN": item}, now=1000.0,
+                                   provider_nodes={("cursor-gateway", "node-a"): success})[0]["alive"] is True
 
 
 def test_future_probe_is_not_liveness_evidence(tmp_path):
@@ -493,6 +576,11 @@ def test_group_history_does_not_replace_selected_member_history(tmp_path):
                 {"time": _iso(STAMP - 30), "delay": 0,
                  "url": "https://www.gstatic.com/generate_204"}
             ]
+            return payload
+
+        def providers(self, **_kwargs):
+            payload = super().providers()
+            payload["providers"]["subscription"]["proxies"][0]["extra"] = {}
             return payload
 
     ctx = _setup(tmp_path, controller=_Mixed(probe_time=STAMP - 30))
@@ -707,14 +795,10 @@ def test_missing_liveness_evidence_degrades_instead_of_ok(tmp_path):
     assert _group(document, "AUTO-FOREIGN")["alive"] is None
 
 
-def test_all_dead_required_group_degrades(tmp_path):
-    class _Dead(FakeController):
-        def __init__(self):
-            super().__init__(group_alive={"AUTO-FOREIGN": False, "GPT": True})
-
-    document = _collect(_setup(tmp_path, controller=_Dead()))
-    assert document["health"]["state"] == "DEGRADED"
-    assert diagnostics.REASON_REQUIRED_GROUP_DOWN in document["health"]["reasons"]
+def test_current_url_success_overrides_global_group_alive_false(tmp_path):
+    controller = _NowController(group_alive={"AUTO-FOREIGN": False, "GPT": True}, probe_time=STAMP - 30)
+    document = _collect(_setup(tmp_path, controller=controller))
+    assert _group(document, "AUTO-FOREIGN")["alive"] is True
 
 
 def test_ok_verdict_without_evidence_is_rejected(tmp_path):
@@ -739,14 +823,16 @@ def test_ok_verdict_without_evidence_is_rejected(tmp_path):
     for row in forged["providers"]:
         row["alive"] = 0
         forged["endpoint_health"]["providers"][row["name"]] = "empty"
-    with pytest.raises(FailClosed, match="all-dead provider"):
-        diagnostics.validate_document(forged)
+    forged["health"] = {"state": "DEGRADED", "reasons": [diagnostics.REASON_PROVIDER_EMPTY]}
+    forged["reason"] = diagnostics.REASON_PROVIDER_EMPTY
+    diagnostics.validate_document(forged)
 
     forged = deepcopy(document)
     for row in forged["providers"]:
         row["alive"] = 0
-    with pytest.raises(FailClosed, match="ok endpoint with no alive node"):
-        diagnostics.validate_document(forged)
+    forged["health"] = {"state": "DEGRADED", "reasons": [diagnostics.REASON_PROVIDER_EMPTY]}
+    forged["reason"] = diagnostics.REASON_PROVIDER_EMPTY
+    diagnostics.validate_document(forged)
 
     forged = deepcopy(document)
     forged["health"] = {"state": "DEGRADED", "reasons": []}

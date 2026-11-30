@@ -1209,7 +1209,9 @@ def _root_rollback(
         )
     except Exception as exc:  # noqa: BLE001 - report instead of crashing the rollback
         ok = False
-        ctx.err.write(sanitize("[WARN] reconnect failed: " + _reason(exc) + "\n"))
+        # Exception bodies can contain paths, credentials, or subprocess
+        # output. Rollback's public diagnostic is deliberately fixed.
+        ctx.err.write("[WARN] reconnect failed (reason=reconnect_failed)\n")
     if ok:
         ctx.say("已自动切回 " + name)
     else:

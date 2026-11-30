@@ -759,6 +759,33 @@ def test_rollback_refuses_nextin_when_disable_readback_false(tmp_path):
     assert any("mpm-switch nextin" in warning for warning in report.warnings)
 
 
+def test_rollback_reconnect_exception_body_is_not_written(tmp_path, monkeypatch):
+    ctx = _root_ctx(tmp_path, connected=False)
+    monkeypatch.setattr(
+        switch, "start_vpn_as_user",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("SYNTHETIC-SECRET-BODY")),
+    )
+    report = switch.rollback(ctx, uid=501, user="tester")
+    output = ctx.err.getvalue()
+    assert report.status == "FAILED"
+    assert "reason=reconnect_failed" in output
+    assert "SYNTHETIC-SECRET-BODY" not in output
+
+
+def test_rollback_stop_exception_fails_closed_without_reconnect(tmp_path, monkeypatch):
+    ctx = _root_ctx(tmp_path, connected=False)
+    monkeypatch.setattr(
+        lifecycle, "stop",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("SYNTHETIC-STOP-BODY")),
+    )
+    report = switch.rollback(ctx, uid=501, user="tester")
+    output = ctx.err.getvalue()
+    assert report.status == "FAILED"
+    assert "reason=stop_failed" in output
+    assert "SYNTHETIC-STOP-BODY" not in output
+    assert not any("--nc start" in event for event in ctx.executor.events)
+
+
 def test_rollback_refuses_nextin_when_orphan_core_detected(tmp_path):
     """A leftover *project* mihomo on a project port blocks the Nextin connection.
 

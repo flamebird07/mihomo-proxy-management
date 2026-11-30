@@ -48,7 +48,7 @@ _STATE = re.compile(r"^\s*state\s*=\s*(?P<value>\S+)", re.MULTILINE)
 _PID = re.compile(r"^\s*pid\s*=\s*(?P<value>\d+)", re.MULTILINE)
 _LAST_EXIT = re.compile(r"^\s*last exit code\s*=\s*(?P<value>-?\d+)", re.MULTILINE)
 _PROGRAM = re.compile(r"^\s*program\s*=\s*(?P<value>.+)$", re.MULTILINE)
-_NOT_FOUND = re.compile(r'^Could not find service "(?P<label>[^"]+)" in domain for (?P<domain>system|user/\d+)$', re.IGNORECASE)
+_NOT_FOUND = re.compile(r'^(?:Bad request\.\s*\n)?Could not find service "(?P<label>[^"]+)" in domain for (?P<domain>system|user/\d+)$', re.IGNORECASE)
 _DISABLED_ENTRY = re.compile(
     r'"(?P<label>[^"]+)"\s*=>\s*(?P<value>true|false|disabled|enabled)', re.IGNORECASE
 )
@@ -82,7 +82,7 @@ class LaunchdState:
         }
 
 
-def parse_print(text: str, *, label: str = LABEL, returncode: int = 0) -> LaunchdState:
+def parse_print(text: str, *, label: str = LABEL, domain: str = DOMAIN, returncode: int = 0) -> LaunchdState:
     """Parse ``launchctl print system/<label>`` output.
 
     A non-zero return code or the "Could not find service" message means the
@@ -91,18 +91,26 @@ def parse_print(text: str, *, label: str = LABEL, returncode: int = 0) -> Launch
     payload = text or ""
     missing = _NOT_FOUND.fullmatch(payload.strip())
     if missing:
-        if (returncode != 0 and missing.group("label") == label
-                and missing.group("domain") == DOMAIN):
+        if (returncode == 113 and missing.group("label") == label
+                and missing.group("domain") == domain):
             return LaunchdState(label=label, loaded=False, running=False)
         raise FailClosed("launchctl print failed (reason=query)")
     if returncode != 0:
         raise FailClosed("launchctl print failed (reason=query)")
     if not payload.strip():
         raise FailClosed("launchctl print failed (reason=query)")
-    state_match = _STATE.search(payload)
-    pid_match = _PID.search(payload)
-    exit_match = _LAST_EXIT.search(payload)
-    program_match = _PROGRAM.search(payload)
+    header_re = re.compile(r"^\s*(?P<value>(?:system|user/\d+|gui/\d+)/[^\s]+)\s*=\s*\{\s*$", re.MULTILINE)
+    header = header_re.search(payload)
+    if not header or header.group("value") != f"{domain}/{label}":
+        raise FailClosed("launchctl print failed (reason=query)")
+    next_header = header_re.search(payload, header.end())
+    block = payload[header.end():next_header.start() if next_header else len(payload)]
+    state_match = _STATE.search(block)
+    pid_match = _PID.search(block)
+    exit_match = _LAST_EXIT.search(block)
+    program_match = _PROGRAM.search(block)
+    if not state_match and "path = " not in block:
+        raise FailClosed("launchctl print failed (reason=query)")
     state_text = state_match.group("value") if state_match else ""
     loaded = bool(state_match or "path = " in payload)
     if not loaded:
@@ -190,6 +198,7 @@ class Launchd:
         return parse_print(
             (result.stdout or "") + (result.stderr or ""),
             label=self.label,
+            domain=self.domain,
             returncode=result.returncode,
         )
 
@@ -224,7 +233,15 @@ class Launchd:
         result = self.executor.run(self.bootout_argv())
         if not result.ok:
             # a job that disappeared between print and bootout is success
-            if _NOT_FOUND.search((result.stderr or "") + (result.stdout or "")):
+            try:
+                missing = parse_print(
+                    (result.stdout or "") + (result.stderr or ""),
+                    label=self.label, returncode=result.returncode,
+                    domain=self.domain,
+                )
+            except FailClosed:
+                missing = None
+            if missing is not None and not missing.loaded:
                 return
             raise FailClosed(
                 "launchctl bootout failed (reason=internal)"

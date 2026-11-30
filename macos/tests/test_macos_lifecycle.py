@@ -687,6 +687,44 @@ def test_uninstall_purge_removes_state(tmp_path):
     assert not os.path.exists(ctx.layout.run_dir)
 
 
+def test_uninstall_purge_wrong_exit_code_is_degraded_and_retains_state(tmp_path):
+    ctx, harness, _network = _installed(tmp_path)
+    Path(ctx.layout.config).write_text("keep-me", encoding="utf-8")
+
+    def wrong_rc(argv):
+        if argv[-1].endswith("com.mihomo-proxy-management.core"):
+            return (5, "", 'Could not find service "com.mihomo-proxy-management.core" in domain for system')
+        return harness._print(argv)
+
+    ctx.executor.set("launchctl print", wrong_rc)
+    report = lifecycle.uninstall(ctx, purge=True, quiet=True)
+    assert report.status == "DEGRADED"
+    assert Path(ctx.layout.config).exists()
+
+
+@pytest.mark.parametrize(("code", "response", "expected"), [
+    (113, 'Bad request.\\nCould not find service "com.mihomo-proxy-management.core" in domain for system', "OK"),
+    (5, 'Could not find service "com.mihomo-proxy-management.core" in domain for system', "DEGRADED"),
+    (113, 'Could not find service "com.mihomo-proxy-management.core" in domain for user/501', "DEGRADED"),
+    (113, 'Could not find service "other.label" in domain for system', "DEGRADED"),
+])
+def test_uninstall_print_missing_response_boundaries(tmp_path, code, response, expected):
+    ctx, harness, _network = _installed(tmp_path)
+
+    def respond(argv):
+        if argv[-1].endswith("com.mihomo-proxy-management.core"):
+            return (code, "", response.replace("\\n", "\n"))
+        return harness._print(argv)
+
+    ctx.executor.set("launchctl print", respond)
+    report = lifecycle.uninstall(ctx, purge=True, quiet=True)
+    assert report.status == expected
+    if expected == "OK":
+        assert not os.path.exists(ctx.layout.support)
+    else:
+        assert os.path.exists(ctx.layout.config)
+
+
 def test_uninstall_removes_the_diagnostics_snapshot(tmp_path):
     ctx, _harness, _network = _installed(tmp_path)
     os.makedirs(ctx.layout.diagnostics_dir, exist_ok=True)

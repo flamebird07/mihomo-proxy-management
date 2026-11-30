@@ -391,7 +391,7 @@ def test_cursor_groups_use_hidden_region_leaves_and_provider_owned_probes():
         assert group["empty-fallback"] == "REJECT"
         for leaf, region in zip(leaves, ("US", "JP", "OTHER")):
             regional = groups[leaf]
-            assert regional["type"] == "url-test"
+            assert regional["type"] == "fallback"
             assert regional["hidden"] is True
             assert regional["url"] == url
             assert regional["timeout"] == 8000
@@ -444,7 +444,7 @@ def test_cursor_groups_never_contain_direct():
             assert "DIRECT" not in (group.get("use") or [])
 
 
-def test_cursor_region_priority_and_unknown_history_fail_closed():
+def test_cursor_region_priority_after_probe_convergence_and_reject_empty_or_all_failed():
     document = yaml.safe_load(_render("tun"))
     groups = {group["name"]: group for group in document["proxy-groups"]}
     parent = groups["CURSOR"]
@@ -452,14 +452,14 @@ def test_cursor_region_priority_and_unknown_history_fail_closed():
     # the leading REJECT. With eligible leaves, the fallback order wins even
     # when JP/OTHER report lower delays.
     assert parent["proxies"] == ["REJECT", "CURSOR-US", "CURSOR-JP", "CURSOR-OTHER"]
-    assert all(groups[name]["type"] == "url-test" for name in parent["proxies"][1:])
+    assert all(groups[name]["type"] == "fallback" for name in parent["proxies"][1:])
     assert all(groups[name]["proxies"] == ["REJECT"] for name in parent["proxies"][1:])
     for leaf in parent["proxies"][1:]:
         assert groups[leaf]["url"] == config.CURSOR_PROBES["CURSOR"][0]
         assert groups[leaf]["expected-status"] == 200
 
 
-def test_cursor_automatic_and_fixed_routes_share_business_probe_gate():
+def test_cursor_routes_share_configured_health_check_without_runtime_dial_guarantee():
     """Rendered kernel groups must gate every choice on the provider endpoint."""
     document = yaml.safe_load(_render("tun"))
     groups = {group["name"]: group for group in document["proxy-groups"]}
@@ -471,9 +471,37 @@ def test_cursor_automatic_and_fixed_routes_share_business_probe_gate():
         for region in ("US", "JP", "OTHER"):
             leaf = groups[f"{name}-{region}"]
             assert (leaf["url"], leaf["expected-status"]) == (url, status)
-            assert leaf["type"] == "url-test"
+            assert leaf["type"] == "fallback"
             assert leaf["proxies"] == ["REJECT"]
 
+
+def test_cursor_yaml_documents_fixed_kernel_probe_boundary():
+    document = yaml.safe_load(_render("tun"))
+    groups = {group["name"]: group for group in document["proxy-groups"]}
+    assert groups["CURSOR"]["proxies"] == ["REJECT", "CURSOR-US", "CURSOR-JP", "CURSOR-OTHER"]
+    assert not hasattr(config, "cursor_runtime_candidates")
+    assert not hasattr(config, "cursor_dial_with_fallback")
+
+
+def test_group_specs_empty_url_inherits_provider_probe_url():
+    document = yaml.safe_load(_render("tun"))
+    group = next(item for item in document["proxy-groups"] if item["name"] == "AUTO-FOREIGN")
+    group["url"] = ""
+    specs = config.group_specs(yaml.safe_dump(document, sort_keys=False))
+    spec = next(item for item in specs if item["name"] == "AUTO-FOREIGN")
+    assert spec["url"] == config.AUTO_FOREIGN_URL
+
+
+
+def test_group_specs_proxies_only_group_inherits_kernel_default_url():
+    document = yaml.safe_load(_render("tun"))
+    target = next(group for group in document["proxy-groups"] if group["name"] == "AUTO-FOREIGN")
+    target.pop("use", None)
+    target["proxies"] = ["manual-node"]
+    target.pop("url", None)
+    spec = next(item for item in config.group_specs(yaml.safe_dump(document, sort_keys=False))
+                if item["name"] == "AUTO-FOREIGN")
+    assert spec["url"] == "https://www.gstatic.com/generate_204"
 
 def test_cursor_audit_rejects_drift():
     document = yaml.safe_load(_render("tun"))
@@ -794,6 +822,71 @@ def test_audit_rejects_a_shadowing_direct_rule():
 def test_audit_rejects_protected_rule_shadowing_inserted_at_second(rule):
     document = yaml.safe_load(_render("tun"))
     document["rules"].insert(1, rule)
+    with pytest.raises(config.RenderError):
+        config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
+
+
+@pytest.mark.parametrize("mutation", [
+    "replace_google_target",
+    "insert_unmeasured_chatgpt",
+    "insert_unmeasured_tiktok",
+])
+def test_audit_rejects_normalized_protected_route_mutations(mutation):
+    document = yaml.safe_load(_render("tun"))
+    if mutation == "replace_google_target":
+        document["rules"] = [
+            "GEOSITE,google,GPT" if rule == "GEOSITE,google,PROXY" else rule
+            for rule in document["rules"]
+        ]
+    elif mutation == "insert_unmeasured_chatgpt":
+        document["rules"].insert(1, "DOMAIN-SUFFIX,unmeasured.chatgpt.com,DIRECT")
+    else:
+        document["rules"].insert(1, "DOMAIN-SUFFIX,unmeasured.tiktok.com,DIRECT")
+    with pytest.raises(config.RenderError):
+        config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
+
+
+@pytest.mark.parametrize("rule", ["GEOSITE,openai,DIRECT", "GEOSITE,tiktok,DIRECT"])
+def test_audit_rejects_early_category_rules(rule):
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].insert(1, rule)
+    with pytest.raises(config.RenderError):
+        config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
+
+
+def test_audit_requires_google_category_anchor():
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].remove("GEOSITE,google,PROXY")
+    with pytest.raises(config.RenderError):
+        config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
+
+
+
+@pytest.mark.parametrize("rule", [
+    "DOMAIN-SUFFIX,openai.com,DIRECT",
+    "DOMAIN,api.openai.com,DIRECT",
+    "DOMAIN,google.com,DIRECT",
+    "DOMAIN-SUFFIX,jinritemai.com,VIETNAM",
+    "GEOSITE,google,proxy",
+])
+def test_audit_rejects_protected_target_or_case_bypass(rule):
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].insert(1, rule)
+    with pytest.raises(config.RenderError):
+        config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
+
+
+def test_audit_accepts_normalized_geosite_anchor_and_same_target_precedence():
+    document = yaml.safe_load(_render("tun"))
+    rules = document["rules"]
+    rules[rules.index("GEOSITE,google,PROXY")] = "GEOSITE, Google , PROXY"
+    rules.insert(1, "DOMAIN-SUFFIX,api.chatgpt.com,GPT")
+    config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
+
+
+def test_audit_rejects_removed_tiktok_anchor():
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].remove("GEOSITE,tiktok,VIETNAM")
     with pytest.raises(config.RenderError):
         config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
 

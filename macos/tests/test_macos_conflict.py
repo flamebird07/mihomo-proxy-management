@@ -46,7 +46,7 @@ def _executor(
     if job_pid is None:
         executor.set("launchctl print", (113, "", f'Could not find service "{conflict.LABEL}" in domain for system'))
     else:
-        executor.set("launchctl print", (0, f"state = running\n\tpid = {job_pid}\n", ""))
+        executor.set("launchctl print", (0, f"system/{conflict.LABEL} = {{\n\tstate = running\n\tpid = {job_pid}\n}}\n", ""))
     paths = dict(ps or {})
     executor.set(
         "ps -o comm=",
