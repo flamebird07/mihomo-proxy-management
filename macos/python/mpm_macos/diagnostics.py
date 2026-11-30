@@ -24,6 +24,7 @@ it.
 
 from __future__ import annotations
 
+import datetime
 import errno
 import json
 import os
@@ -33,7 +34,12 @@ import time
 from typing import Any
 
 from mpm_common import policy
-from mpm_common.atomicio import ensure_dir, read_text_strict, write_atomic
+from mpm_common.atomicio import (
+    ensure_dir_beneath,
+    read_regular_beneath,
+    read_text_strict,
+    write_atomic_beneath,
+)
 from mpm_common.controller_health import ControllerError
 from mpm_common.errors import FailClosed
 
@@ -41,13 +47,18 @@ from . import config as config_mod
 from .paths import Layout
 
 SNAPSHOT_SCHEMA = "mpm.diagnostics"
-SNAPSHOT_VERSION = 1
+#: Version 2 adds ``probed_age``: an alive verdict without recent probe
+#: timestamps is not evidence and must not be published as healthy.
+SNAPSHOT_VERSION = 2
 SNAPSHOT_UID = 0
 SNAPSHOT_MODE = 0o644
 SNAPSHOT_MAX_BYTES = 256 * 1024
 #: Reject a timestamp this far in the future (clock skew between the root job
 #: and the reader is normal; a far-future stamp is tampering).
 SNAPSHOT_FUTURE_SKEW = 60
+#: An ``alive: true`` group is only evidence when its newest probe is no older
+#: than this (the slowest production group cycle is 300 s + settle).
+LIVENESS_MAX_AGE = 900
 
 #: Policy group names the snapshot may describe.  A name outside this tuple is
 #: rejected by both the writer and the reader, so a tampered/unknown group can
@@ -79,7 +90,12 @@ SNAPSHOT_GROUPS: tuple[str, ...] = (
     "GLOBAL",
 )
 
-PROVIDER_NAMES: tuple[str, ...] = ("node-valid", "subscription", "source1-local")
+PROVIDER_NAMES: tuple[str, ...] = (
+    "node-valid",
+    "subscription",
+    "source1-local",
+    *config_mod.cursor_provider_names(),
+)
 
 GROUP_TYPES = frozenset(
     {"fallback", "select", "url-test", "load-balance", "relay", "direct", "reject", "compatible"}
@@ -186,7 +202,7 @@ _HEALTH_KEYS = frozenset({"state", "reasons"})
 _CONTROLLER_KEYS = frozenset({"reachable", "version"})
 _ENDPOINT_KEYS = frozenset({"controller", "providers"})
 _PROVIDER_KEYS = frozenset({"name", "total", "alive"})
-_GROUP_KEYS = frozenset({"name", "type", "matched", "now", "alive"})
+_GROUP_KEYS = frozenset({"name", "type", "matched", "now", "alive", "probed_age"})
 _RULES_KEYS = frozenset({"total", "direct", "by_type"})
 
 
@@ -284,7 +300,7 @@ def collect_snapshot(ctx: Any, *, now: float | None = None) -> dict[str, Any]:
             endpoint_states = {}
             reasons.append(REASON_CONTROLLER_UNREACHABLE)
 
-    groups = _group_rows(specs, names, proxies)
+    groups = _group_rows(specs, names, proxies, now=int(now if now is not None else time.time()))
 
     from .lifecycle import REQUIRED_HEALTHY_GROUPS
 
@@ -350,11 +366,60 @@ def _provider_summary(client: Any, proxies: dict[str, Any]) -> tuple[list[dict[s
             if flag is None:
                 entry = proxies.get(node_name)
                 flag = entry.get("alive") if isinstance(entry, dict) else None
-            if flag is True:
+            if _strict_bool(flag) is True:
                 alive += 1
         rows.append({"name": name, "total": min(total, _MAX_COUNT), "alive": min(alive, total)})
         states[name] = "ok" if alive else "empty"
     return rows, states
+
+
+def _strict_bool(value: Any) -> bool | None:
+    """A JSON ``true``/``false`` only; ``"false"``/``1``/absent mean "unknown"."""
+    return value if isinstance(value, bool) else None
+
+
+def _probe_stamp(value: Any) -> int | None:
+    """Newest probe time in a mihomo history list (epoch seconds)."""
+    if not isinstance(value, list):
+        return None
+    newest: int | None = None
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        raw = entry.get("time")
+        if not isinstance(raw, str):
+            continue
+        try:
+            moment = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        stamp = int(moment.timestamp())
+        newest = stamp if newest is None else max(newest, stamp)
+    return newest
+
+
+def _row_probe_stamp(item: dict[str, Any]) -> int | None:
+    """Newest probe time published on a proxy/group entry (all test urls)."""
+    stamps = [_probe_stamp(item.get("history"))]
+    extra = item.get("extra")
+    if isinstance(extra, dict):
+        for option in extra.values():
+            if isinstance(option, dict):
+                stamps.append(_probe_stamp(option.get("history")))
+    found = [stamp for stamp in stamps if stamp is not None]
+    return max(found) if found else None
+
+
+def _group_evidence(
+    item: dict[str, Any], member_names: list[str], proxies: dict[str, Any]
+) -> int | None:
+    stamps = [_row_probe_stamp(item)]
+    for member in member_names:
+        member_item = proxies.get(member)
+        if isinstance(member_item, dict):
+            stamps.append(_row_probe_stamp(member_item))
+    found = [stamp for stamp in stamps if stamp is not None]
+    return max(found) if found else None
 
 
 def _filtered_members(names: list[str], pattern: str) -> list[str]:
@@ -363,7 +428,7 @@ def _filtered_members(names: list[str], pattern: str) -> list[str]:
 
 
 def _group_rows(
-    specs: list[dict[str, Any]], names: list[str], proxies: dict[str, Any]
+    specs: list[dict[str, Any]], names: list[str], proxies: dict[str, Any], *, now: int
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for spec in specs:
@@ -387,14 +452,26 @@ def _group_rows(
             "matched": matched,
             "now": None,
             "alive": None,
+            "probed_age": None,
         }
         item = proxies.get(name)
         if isinstance(item, dict):
-            alive = item.get("alive")
-            row["alive"] = bool(alive) if alive is not None else None
             selected = item.get("now")
             if isinstance(selected, str) and selected in members:
                 row["now"] = f"member-{members.index(selected) + 1}"
+            stamp = _group_evidence(item, members, proxies)
+            if stamp is not None:
+                row["probed_age"] = max(0, now - stamp)
+            # ``alive`` must be a real JSON boolean *and* be backed by a recent
+            # probe.  A string "false", a bare 1, or an alive flag with no
+            # history is not evidence and is published as unknown, which
+            # degrades the health verdict instead of reporting OK.
+            alive = _strict_bool(item.get("alive"))
+            if alive is True and (
+                row["probed_age"] is None or row["probed_age"] > LIVENESS_MAX_AGE
+            ):
+                alive = None
+            row["alive"] = alive
         rows.append(row)
     return rows
 
@@ -422,27 +499,27 @@ def _rule_summary(text: str) -> dict[str, Any]:
 def write_snapshot(layout: Layout, document: dict[str, Any], *, require_root_owner: bool = True) -> str:
     """Atomically publish ``document`` as the fixed 0644 snapshot file.
 
-    The directory must be a real (non-symlink) directory that is not writable
-    by group/other - and owned by ``root:wheel`` in production.  Writing the
-    temp file inside that directory and ``os.replace``-ing it keeps a reader
-    from ever seeing a partial snapshot and keeps a symlink planted in the
-    target path irrelevant (the replace removes the link itself).
+    Every filesystem operation is anchored at the trusted root: the directory
+    chain is opened component by component with ``O_NOFOLLOW`` (and created
+    with ``mkdirat``) and the file is replaced through the parent directory
+    descriptor, so a symlink planted between the check and the write can never
+    redirect this 0644 root file.  An existing directory is audited, never
+    silently chmod-ed, and an existing special target (FIFO, device) is
+    refused instead of being unlinked.
     """
     validate_document(document)
+    anchor = layout.root
     directory = layout.diagnostics_dir
     if os.path.lexists(directory):
-        # An existing directory is audited before anything touches it: a
-        # symlink planted here or a group/other-writable mode is refused, not
-        # silently "fixed" by a chmod.
         _check_directory(directory, require_root_owner=require_root_owner)
     else:
-        ensure_dir(directory, 0o755)
+        ensure_dir_beneath(anchor, directory, 0o755)
         _check_directory(directory, require_root_owner=require_root_owner)
     payload = json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     size = len(payload.encode("utf-8"))
     if size > SNAPSHOT_MAX_BYTES:
         raise FailClosed(f"diagnostics snapshot would exceed {SNAPSHOT_MAX_BYTES} bytes")
-    write_atomic(layout.diagnostics_snapshot, payload, mode=SNAPSHOT_MODE, mkdir=False)
+    write_atomic_beneath(anchor, layout.diagnostics_snapshot, payload, mode=SNAPSHOT_MODE)
     _check_snapshot_stat(os.stat(layout.diagnostics_snapshot, follow_symlinks=False), expected_uid=None)
     return payload
 
@@ -476,25 +553,26 @@ def read_snapshot(
     """Read and strictly validate the diagnostics snapshot.
 
     ``expected_uid`` and ``max_age_seconds`` exist so tests can state their own
-    host facts; production calls the defaults (root-owned, fresh).
+    host facts; production calls the defaults (root-owned, fresh).  The parent
+    chain is walked without following symlinks and the final file is opened
+    with ``O_NOFOLLOW|O_NONBLOCK``, so neither a symlink swap nor a FIFO can
+    redirect or block this read.
     """
-    if os.path.islink(path):
-        raise FailClosed("refusing symlinked diagnostics snapshot")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise FailClosed(f"diagnostics snapshot unavailable: {_errno_name(exc)}") from exc
-    try:
-        info = os.fstat(descriptor)
+    anchor = os.sep if os.path.isabs(path) else os.curdir
+
+    def _validate(info: os.stat_result) -> None:
         _check_snapshot_stat(info, expected_uid=expected_uid)
         if info.st_size <= 0:
             raise FailClosed("diagnostics snapshot is empty")
         if info.st_size > max_bytes:
             raise FailClosed(f"diagnostics snapshot exceeds {max_bytes} bytes")
-        raw = os.read(descriptor, int(info.st_size) + 1)
-    finally:
-        os.close(descriptor)
+
+    try:
+        raw = read_regular_beneath(anchor, path, max_bytes=max_bytes, validate=_validate)
+    except FailClosed:
+        raise
+    except OSError as exc:
+        raise FailClosed(f"diagnostics snapshot unavailable: {_errno_name(exc)}") from exc
     if len(raw) > max_bytes:
         raise FailClosed(f"diagnostics snapshot exceeds {max_bytes} bytes")
     try:
@@ -610,6 +688,8 @@ def validate_document(document: Any) -> None:
             _string(row["now"], f"groups[{index}].now", pattern=_MEMBER_RE)
         if row["alive"] is not None:
             _bool(row["alive"], f"groups[{index}].alive")
+        if row["probed_age"] is not None:
+            _int(row["probed_age"], f"groups[{index}].probed_age", minimum=0, maximum=_MAX_COUNT)
 
     rules = _mapping(document["rules"], "rules")
     _keys(rules, _RULES_KEYS, "rules")
@@ -661,18 +741,38 @@ def _cross_fields(document: dict[str, Any]) -> None:
 
     from .lifecycle import REQUIRED_HEALTHY_GROUPS
 
+    endpoint_providers = endpoints["providers"]
+    rows_by_name = {row["name"]: row for row in document["providers"]}
+    if set(endpoint_providers) != set(rows_by_name):
+        raise FailClosed(
+            "diagnostics snapshot endpoint states do not match the provider rows"
+        )
+    for provider_name, row in rows_by_name.items():
+        state_for_provider = endpoint_providers[provider_name]
+        if state_for_provider == "ok" and row["alive"] <= 0:
+            raise FailClosed("diagnostics snapshot reports an ok endpoint with no alive node")
+        if state_for_provider != "ok" and row["alive"] > 0:
+            raise FailClosed("diagnostics snapshot hides an alive provider behind an empty endpoint")
+
     rows = {row["name"]: row for row in document["groups"]}
     for group_name in REQUIRED_HEALTHY_GROUPS:
         row = rows.get(group_name)
         alive = row["alive"] if row is not None else None
-        if state == "OK" and alive is not True:
-            raise FailClosed(
-                f"diagnostics snapshot is OK without liveness evidence for {group_name}"
-            )
+        if state == "OK":
+            if alive is not True:
+                raise FailClosed(
+                    f"diagnostics snapshot is OK without liveness evidence for {group_name}"
+                )
+            if row["probed_age"] is None or row["probed_age"] > LIVENESS_MAX_AGE:
+                raise FailClosed(
+                    f"diagnostics snapshot is OK without recent probe evidence for {group_name}"
+                )
         if alive is False and REASON_REQUIRED_GROUP_DOWN not in reasons:
             raise FailClosed("diagnostics snapshot hides a down required group")
         if alive is None and state != "OK" and REASON_LIVENESS_MISSING not in reasons:
             raise FailClosed("diagnostics snapshot hides missing liveness evidence")
+        if alive is True and (row["probed_age"] is None or row["probed_age"] > LIVENESS_MAX_AGE):
+            raise FailClosed("diagnostics snapshot claims a live group without probe evidence")
 
     if state == "OK":
         if not document["providers"]:

@@ -437,6 +437,71 @@ def test_provider_refresh_failure_is_retried_next_tick(tmp_path):
     assert not os.path.exists(marker), "hash persisted only after success"
 
 
+def test_provider_reload_is_refused_when_the_running_kernel_is_below_floor(tmp_path):
+    """A hot reload makes the running kernel parse new input; a below-floor
+    kernel must be refused before the controller is contacted."""
+    layout = _ready(tmp_path)
+    os.makedirs(layout.node_state_dir, exist_ok=True)
+    os.makedirs(layout.providers, exist_ok=True)
+    Path(layout.valid_provider_file).write_text("proxies: []\n", encoding="utf-8")
+    calls: list[str] = []
+    lines: list[str] = []
+
+    def below_floor() -> None:
+        raise RuntimeError("Mihomo Meta v1.18.0")
+
+    assert node_pipeline.maybe_refresh_provider(
+        layout,
+        say=lines.append,
+        reload_provider=lambda _s: calls.append("reload"),
+        kernel_check=below_floor,
+    ) is False
+    assert calls == [], "the reload never reaches the controller"
+    assert any("below the supported floor" in line for line in lines)
+    marker = os.path.join(layout.node_state_dir, "provider.sha256")
+    assert not os.path.exists(marker)
+
+
+def test_core_reload_is_refused_when_the_running_kernel_is_below_floor(tmp_path):
+    layout = _ready(tmp_path)
+    lines: list[str] = []
+
+    def below_floor() -> None:
+        raise RuntimeError("kernel too old")
+
+    assert node_pipeline._reload_core(
+        layout, say=lines.append, kernel_check=below_floor
+    ) is False
+    assert any("core reload skipped" in line for line in lines)
+
+
+def test_gpt_logs_never_echo_node_names(tmp_path):
+    """Node names can carry a subscription marker; logs only carry fingerprints."""
+    layout = _ready(tmp_path)
+    _write_secret(layout)
+    api = _FakeAPI(
+        members=["AUTO-FOREIGN", "US-SECRET-01", "JP-SECRET-02"],
+        delays={"US-SECRET-01": 40, "JP-SECRET-02": 50},
+        now="AUTO-FOREIGN",
+    )
+    lines: list[str] = []
+
+    class _Probe:
+        def __enter__(self):
+            return lambda _name: "US"
+
+        def __exit__(self, *_exc):
+            return False
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(node_pipeline, "_gpt_probe_session", lambda *_a, **_k: _Probe())
+        node_pipeline.switch_gpt(layout, say=lines.append, api_json=api.json)
+
+    joined = "\n".join(lines)
+    assert "US-SECRET-01" not in joined and "JP-SECRET-02" not in joined
+    assert "node#" in joined
+
+
 # ---- switch_gpt -----------------------------------------------------------------
 
 

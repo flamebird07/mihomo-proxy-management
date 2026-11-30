@@ -14,7 +14,7 @@ import sys
 from typing import TextIO
 
 from mpm_common.errors import ExitCode, FailClosed, MpmError
-from mpm_common.sanitize import HOST, sanitize
+from mpm_common.sanitize import sanitize
 
 from . import __version__, boot as boot_mod, context as context_mod, lifecycle
 from . import probe as probe_mod
@@ -325,14 +325,20 @@ def main(
         ctx.quiet = bool(getattr(args, "quiet", False))
         report = dispatch(ctx, args)
     except MpmError as exc:
-        err.write(sanitize(f"[FAIL] {exc.message}") + "\n")
+        # Fixed reason codes only: the exception text can embed a path, URL or
+        # provider name, so it never reaches a stream.
+        reason = {
+            int(ExitCode.FAIL_CLOSED): "fail_closed",
+            int(ExitCode.NOT_READY): "not_ready",
+            int(ExitCode.UNSUPPORTED): "unsupported",
+        }.get(int(exc.exit_code or ExitCode.FAILURE), "failure")
+        err.write(f"[FAIL] reason={reason}\n")
         return int(exc.exit_code or ExitCode.FAILURE)
     except KeyboardInterrupt:  # pragma: no cover
-        err.write("[FAIL] interrupted\n")
+        err.write("[FAIL] reason=interrupted\n")
         return 130
-    except Exception as exc:  # last-resort guard: never leak exception text
-        err.write(HOST.text(f"[FAIL] unexpected {type(exc).__name__}"))
-        err.write("\n")
+    except Exception:  # last-resort guard: never leak exception text
+        err.write("[FAIL] reason=internal\n")
         return 1
 
     try:

@@ -225,9 +225,32 @@ def _loaded_provider_hash(layout: Layout) -> str | None:
         return None
 
 
+def _anon(name: object) -> str:
+    """Stable, non-reversible node label for logs (names can carry markers)."""
+    import hashlib
+
+    return "node#" + hashlib.sha256(str(name).encode("utf-8")).hexdigest()[:8]
+
+
+def _kernel_gate(layout: Layout) -> None:
+    """Refuse to hand a reload to a kernel below the supported floor.
+
+    Both the provider reload and ``/configs`` make the *running* kernel parse
+    fresh input, so the binary executing the config - not just the one that
+    rendered it - must satisfy the same capability floor as ``configure``.
+    """
+    from mpm_common.executor import Executor
+
+    binary = context_mod.resolve_runtime_binary(layout)
+    if not binary:
+        raise RuntimeError("installed mihomo binary is missing")
+    config.require_kernel_capability(binary, Executor())
+
+
 def maybe_refresh_provider(layout: Layout, *,
                            say: Callable[[str], None] = print,
                            reload_provider: Callable[[str], int | None] | None = None,
+                           kernel_check: Callable[[], None] | None = None,
                            ) -> bool:
     """Hot-reload the node-valid file provider when its content changed.
 
@@ -245,11 +268,23 @@ def maybe_refresh_provider(layout: Layout, *,
     if current == _loaded_provider_hash(layout):
         return False
 
+    if kernel_check is not None:
+        try:
+            kernel_check()
+        except Exception:  # noqa: BLE001 - a below-floor kernel must not receive input
+            say("node-pipeline: running kernel below the supported floor; reload skipped")
+            return False
+
     if reload_provider is None:
         def reload_provider(_secret: str) -> int | None:
             import urllib.error
             import urllib.request
 
+            try:
+                _kernel_gate(layout)
+            except Exception:  # noqa: BLE001 - below-floor kernel: no reload
+                say("node-pipeline: running kernel below the supported floor; reload skipped")
+                return None
             values = _read_secret_values(layout.secret_file)
             secret = (values.get("SECRET") or "").strip()
             request = urllib.request.Request(
@@ -480,11 +515,11 @@ def switch_gpt(layout: Layout, *, say: Callable[[str], None] = print,
         delays = call("/group/GPT/delay?timeout=3000&expected=200&url="
                       + urllib.parse.quote(config.GPT_URL, safe=""))
     except Exception as exc:  # noqa: BLE001 - transient controller slowness
-        say("node-pipeline: group delay unavailable, keeping " + str(current)
+        say("node-pipeline: group delay unavailable, keeping " + _anon(current)
             + ": " + type(exc).__name__)
         return None
     if not isinstance(delays, dict):
-        say("node-pipeline: group delay returned no map; keeping " + str(current))
+        say("node-pipeline: group delay returned no map; keeping " + _anon(current))
         return None
     members = set(gpt.get("all") or ()) - {"AUTO-FOREIGN", "DIRECT", "COMPATIBLE"}
     names = sorted(
@@ -494,7 +529,7 @@ def switch_gpt(layout: Layout, *, say: Callable[[str], None] = print,
         key=lambda name: (delays[name], name != current, name),
     )
     if not names:
-        say("node-pipeline: no alive GPT pool member; keeping " + str(current))
+        say("node-pipeline: no alive GPT pool member; keeping " + _anon(current))
         return None
 
     verified: dict[str, str] = {}
@@ -507,10 +542,10 @@ def switch_gpt(layout: Layout, *, say: Callable[[str], None] = print,
                     break
     best_region = next((region for region in _GPT_REGIONS if region in verified), None)
     if best_region is None:
-        say("node-pipeline: no verified US/SG/JP GPT exit; keeping " + str(current))
+        say("node-pipeline: no verified US/SG/JP GPT exit; keeping " + _anon(current))
         return None
     best_name = verified[best_region]
-    details = f"{best_name} ({best_region}, {delays[best_name]}ms)"
+    details = f"{_anon(best_name)} ({best_region}, {delays[best_name]}ms)"
     live = call("/proxies/GPT")
     if ((live.get("type") or "").lower() != "selector" or live.get("now") != current
             or best_name not in (live.get("all") or ())
@@ -523,7 +558,7 @@ def switch_gpt(layout: Layout, *, say: Callable[[str], None] = print,
     call("/proxies/GPT", method="PUT", body={"name": best_name})
     if call("/proxies/GPT").get("now") != best_name:
         raise RuntimeError("GPT selection could not be verified")
-    say(f"node-pipeline: GPT -> {details} (was {current})")
+    say(f"node-pipeline: GPT -> {details} (was {_anon(current)})")
     return best_name
 
 
@@ -594,8 +629,8 @@ def apply_presence(
                 return False
             if not _reload_core(layout, say=say):
                 return False
-    except Exception as exc:  # noqa: BLE001 - any failure defers to the next tick
-        say("node-pipeline: re-render error, apply deferred: " + HOST.text(str(exc))[:200])
+    except Exception:  # noqa: BLE001 - any failure defers to the next tick
+        say("node-pipeline: re-render error, apply deferred")
         return False
 
     os.makedirs(layout.node_state_dir, mode=0o700, exist_ok=True)
@@ -612,11 +647,17 @@ def apply_presence(
     return True
 
 
-def _reload_core(layout: Layout, *, say: Callable[[str], None] = print) -> bool:
+def _reload_core(layout: Layout, *, say: Callable[[str], None] = print,
+                 kernel_check: Callable[[], None] | None = None) -> bool:
     """Return whether the live controller accepted the configuration reload."""
     import urllib.error
     import urllib.request
 
+    try:
+        (kernel_check or (lambda: _kernel_gate(layout)))()
+    except Exception:  # noqa: BLE001 - below-floor kernel: refuse to reload it
+        say("node-pipeline: running kernel below the supported floor; core reload skipped")
+        return False
     values = _read_secret_values(layout.secret_file)
     secret = (values.get("SECRET") or "").strip()
     request = urllib.request.Request(
@@ -669,9 +710,8 @@ def main(
     maybe_refresh_provider(layout)
     try:
         switch_gpt(layout)
-    except Exception as exc:  # noqa: BLE001 - report switch failure without rolling back the provider
-        print("node-pipeline: GPT switch failed: "
-              + HOST.text(f"{type(exc).__name__}: {exc}")[:200])
+    except Exception:  # noqa: BLE001 - report switch failure without rolling back the provider
+        print("node-pipeline: GPT switch failed")
         return EXIT_STEP_FAILED
     return steps_code
 

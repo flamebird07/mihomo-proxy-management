@@ -703,6 +703,70 @@ def test_uninstall_disables_a_job_even_when_bootout_fails(tmp_path):
     assert any("uninstall incomplete" in warning for warning in report.warnings)
 
 
+def test_uninstall_keeps_plists_and_snapshot_when_stop_is_not_confirmed(tmp_path, monkeypatch):
+    """A stop that cannot be confirmed is a DEGRADED teardown, never file loss:
+    the plists stay as the retry assets and the snapshot is not removed."""
+    ctx, _harness, _network = _installed(tmp_path)
+    diagnostics_dir = Path(ctx.layout.diagnostics_dir)
+    diagnostics_dir.mkdir(parents=True, exist_ok=True)
+    Path(ctx.layout.diagnostics_snapshot).write_text("{}", encoding="utf-8")
+
+    def unconfirmed_stop(_ctx, *, quiet=False):
+        report = lifecycle.Report(command="stop")
+        report.status = "FAILED"
+        return report
+
+    monkeypatch.setattr(lifecycle, "stop", unconfirmed_stop)
+
+    report = lifecycle.uninstall(ctx, quiet=True)
+
+    assert report.status == "DEGRADED"
+    assert os.path.exists(ctx.layout.plist), "the core plist is the retry asset"
+    assert os.path.exists(ctx.layout.snapshot_plist)
+    assert os.path.exists(ctx.layout.diagnostics_snapshot)
+
+
+def test_start_runs_the_kernel_gate_even_for_a_running_core(tmp_path):
+    ctx, _harness, _network = _installed(tmp_path)
+    calls: list[str] = []
+
+    class _Running:
+        def state(self):
+            return type("State", (), {"running": True, "loaded": True})()
+
+    ctx.launchd = lambda: _Running()
+
+    def below_floor(binary: str) -> None:
+        calls.append(binary)
+        raise FailClosed("kernel below the supported floor")
+
+    ctx.kernel_checker = below_floor
+
+    with pytest.raises(FailClosed):
+        lifecycle.start(ctx, quiet=True)
+
+    assert calls == [ctx.layout.binary], "a running core is gated before any early return"
+
+
+def test_start_runs_the_kernel_gate_for_a_reused_config(tmp_path):
+    """A same-mode start reuses ``config.yaml`` and skips ``configure``; the
+    gate must still run, because that kernel parses the existing file."""
+    ctx, _harness, _network = _installed(tmp_path)
+    state = lifecycle.load_state(ctx.layout)
+    assert state.mode == "tun" and os.path.isfile(ctx.layout.config)
+    calls: list[str] = []
+
+    def gate(binary: str) -> None:
+        calls.append(binary)
+        raise RuntimeError("gate passed")
+
+    ctx.kernel_checker = gate
+    with pytest.raises(RuntimeError, match="gate passed"):
+        lifecycle.start(ctx, quiet=True)
+
+    assert calls == [ctx.layout.binary]
+
+
 def test_install_refuses_a_symlinked_managed_directory(tmp_path):
     if os.name == "nt":
         pytest.skip("symlink semantics are POSIX-only")

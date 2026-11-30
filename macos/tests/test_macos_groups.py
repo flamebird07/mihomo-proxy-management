@@ -120,7 +120,9 @@ def test_groups_reports_the_current_selection(tmp_path):
     report = lifecycle.groups(ctx)
 
     rows = {row["name"]: row for row in report.data["groups"]}
-    assert rows["AUTO-FOREIGN"]["now"] == "香港-01"
+    # The privileged report anonymises the selected node like the snapshot.
+    assert rows["AUTO-FOREIGN"]["now"] == "member-1"
+    assert "香港-01" not in str(report.data)
 
 
 def test_groups_fails_closed_on_an_unreadable_config(tmp_path):

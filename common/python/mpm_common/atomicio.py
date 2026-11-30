@@ -18,7 +18,7 @@ import os
 import secrets
 import shutil
 import stat
-from typing import Iterator
+from typing import Callable, Iterator
 
 from .errors import FailClosed
 
@@ -144,6 +144,187 @@ def ensure_dir(path: str, mode: int) -> None:
     """Create ``path`` (parents included) and force its mode."""
     os.makedirs(path, exist_ok=True)
     os.chmod(path, mode)
+
+
+# ---- dir-fd anchored access (TOCTOU / symlink / FIFO safe) -----------------
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+
+def _errno_name(exc: OSError) -> str:
+    try:
+        return errno.errorcode.get(exc.errno or 0, "EIO")
+    except Exception:
+        return "EIO"
+
+
+def _relative_parts(anchor: str, path: str) -> tuple[str, list[str], str]:
+    """``(anchor_abs, components_below_anchor, basename)`` - never escapes."""
+    base = os.path.abspath(anchor)
+    target = os.path.abspath(path)
+    if target == base:
+        raise FailClosed("the trusted anchor cannot be the target itself")
+    prefix = base.rstrip(os.sep) + os.sep
+    if not target.startswith(prefix):
+        raise FailClosed("path escapes the trusted anchor")
+    relative = os.path.relpath(os.path.dirname(target), base)
+    components = [] if relative == "." else relative.split(os.sep)
+    return base, components, os.path.basename(target)
+
+
+def open_parent_beneath(anchor: str, path: str) -> tuple[int, str]:
+    """Open ``path``'s parent directory anchored below ``anchor``.
+
+    Every component is opened relative to the previous directory descriptor
+    with ``O_NOFOLLOW|O_DIRECTORY``, so a symlink swapped in after an earlier
+    check is never followed and the caller's later operations cannot be
+    redirected.  The returned descriptor must be closed by the caller.
+    """
+    base, components, name = _relative_parts(anchor, path)
+    if not name:
+        raise FailClosed("path has no file name")
+    flags = os.O_RDONLY | _O_DIRECTORY | _NOFOLLOW
+    try:
+        descriptor = os.open(base, flags)
+    except OSError as exc:
+        raise FailClosed(f"cannot open the trusted anchor ({_errno_name(exc)})") from exc
+    try:
+        for part in components:
+            try:
+                child = os.open(part, flags, dir_fd=descriptor)
+            except FileNotFoundError as exc:
+                raise FailClosed("parent directory is missing") from exc
+            except OSError as exc:
+                raise FailClosed(
+                    f"refusing an unsafe parent directory ({_errno_name(exc)})"
+                ) from exc
+            os.close(descriptor)
+            descriptor = child
+        return descriptor, name
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def ensure_dir_beneath(anchor: str, path: str, mode: int) -> None:
+    """Create ``path`` below ``anchor`` component by component, symlink-safe.
+
+    Each missing component is created relative to the directory descriptor of
+    its (already verified) parent, so a link planted between validation and
+    creation can never redirect the mkdir.  Only the final directory gets
+    ``mode``; parents are created ``0755``.
+    """
+    base, components, name = _relative_parts(anchor, path)
+    flags = os.O_RDONLY | _O_DIRECTORY | _NOFOLLOW
+    try:
+        descriptor = os.open(base, flags)
+    except OSError as exc:
+        raise FailClosed(f"cannot open the trusted anchor ({_errno_name(exc)})") from exc
+    try:
+        for part in [*components, name]:
+            try:
+                child = os.open(part, flags, dir_fd=descriptor)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=descriptor)
+                    child = os.open(part, flags, dir_fd=descriptor)
+                except OSError as exc:
+                    raise FailClosed(
+                        f"cannot create a managed directory ({_errno_name(exc)})"
+                    ) from exc
+            except OSError as exc:
+                raise FailClosed(
+                    f"refusing an unsafe managed directory ({_errno_name(exc)})"
+                ) from exc
+            os.close(descriptor)
+            descriptor = child
+        os.fchmod(descriptor, mode)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    os.close(descriptor)
+
+
+def read_regular_beneath(
+    anchor: str,
+    path: str,
+    *,
+    max_bytes: int,
+    validate: "Callable[[os.stat_result], None] | None" = None,
+) -> bytes:
+    """Read a regular file below ``anchor`` without ever blocking on a FIFO.
+
+    ``O_NONBLOCK`` makes a FIFO open return immediately; the ``fstat`` that
+    follows then rejects it (and any other non-regular target) before a single
+    byte is read.  ``validate`` runs on that ``fstat`` result (ownership, mode)
+    while the descriptor is still open, so a replace cannot slip in between the
+    check and the read.
+    """
+    descriptor, name = open_parent_beneath(anchor, path)
+    try:
+        flags = os.O_RDONLY | _NOFOLLOW | _NONBLOCK
+        try:
+            file_fd = os.open(name, flags, dir_fd=descriptor)
+        except OSError as exc:
+            raise FailClosed(f"cannot open the file ({_errno_name(exc)})") from exc
+        try:
+            info = os.fstat(file_fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise FailClosed("refusing a non-regular file")
+            if validate is not None:
+                validate(info)
+            if info.st_size > max_bytes:
+                raise FailClosed(f"file exceeds {max_bytes} bytes")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(file_fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise FailClosed(f"file exceeds {max_bytes} bytes")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            os.close(file_fd)
+    finally:
+        os.close(descriptor)
+
+
+def write_atomic_beneath(anchor: str, path: str, content: str | bytes, *, mode: int) -> None:
+    """Atomically replace ``path`` below ``anchor`` (symlink/FIFO safe).
+
+    An existing target must be a regular file: replacing a FIFO or a device
+    node is refused instead of silently unlinking it.
+    """
+    data = normalize_text(content).encode("utf-8") if isinstance(content, str) else content
+    descriptor, name = open_parent_beneath(anchor, path)
+    try:
+        try:
+            existing = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            raise FailClosed("refusing to replace a non-regular target")
+        tmp = tmp_name(".mpm")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW
+        file_fd = os.open(tmp, flags, mode, dir_fd=descriptor)
+        try:
+            with os.fdopen(file_fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp, dir_fd=descriptor)
+            raise
+        os.chmod(tmp, mode, dir_fd=descriptor)
+        os.replace(tmp, name, src_dir_fd=descriptor, dst_dir_fd=descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def is_noop(path: str, content: str | bytes, *, mode: int) -> bool:

@@ -40,6 +40,7 @@ from mpm_common.atomicio import (
     check_output_mode,
     check_secret_input,
     ensure_dir,
+    ensure_dir_beneath,
     is_noop,
     read_text_strict,
     remove_if_present,
@@ -592,6 +593,20 @@ def _check_managed_chain(root: str, path: str) -> None:
             raise FailClosed(f"managed directory path is not a directory: {current}")
 
 
+def _anchored(root: str, path: str) -> tuple[str, str]:
+    """Map a managed path onto a real chain below the trusted root.
+
+    On the real host ``/var`` is a symlink to ``/private/var``; mapping it to
+    the resolved prefix keeps the dir-fd walk (which never follows a link) from
+    tripping over that one system-provided link.
+    """
+    base = os.path.abspath(root)
+    target = os.path.abspath(path)
+    if base == os.sep and (target == "/var" or target.startswith("/var" + os.sep)):
+        target = "/private" + target
+    return base, target
+
+
 def _prepare_dirs(ctx: Context) -> list[str]:
     dirs = managed_dirs(ctx.layout)
     # Validate the whole chain first: a refusal must not leave half-created
@@ -601,7 +616,8 @@ def _prepare_dirs(ctx: Context) -> list[str]:
     created: list[str] = []
     for path, mode in dirs:
         existed = os.path.isdir(path) and not os.path.islink(path)
-        ensure_dir(path, mode)
+        anchor, target = _anchored(ctx.layout.root, path)
+        ensure_dir_beneath(anchor, target, mode)
         if not existed:
             created.append(path)
     layout = ctx.layout
@@ -839,7 +855,7 @@ def _default_validator(ctx: Context) -> Callable[[str], None]:
             candidate = os.path.join(staging, "config.yaml")
             write_atomic(candidate, text, mode=0o600, mkdir=False)
             config_mod.validate(
-                binary, candidate, ctx.layout.mihomo_home, ctx.executor
+                binary, candidate, ctx.layout.mihomo_home, ctx.executor, check_kernel=False
             )
 
     return validate
@@ -1937,10 +1953,10 @@ def _group_liveness(client: ControllerClient) -> dict[str, bool | None]:
     result: dict[str, bool | None] = {}
     for name in REQUIRED_HEALTHY_GROUPS:
         info = proxies.get(name)
-        if isinstance(info, dict) and "alive" in info:
-            result[name] = bool(info["alive"])
-        else:
-            result[name] = None
+        flag = info.get("alive") if isinstance(info, dict) else None
+        # Only a real JSON boolean counts as evidence; a string "false" (or
+        # any other truthy-looking value) is unproven, not alive.
+        result[name] = flag if isinstance(flag, bool) else None
     return result
 
 
@@ -2185,8 +2201,17 @@ def start(
     # The facts are a snapshot from context construction: re-check the
     # installed binary itself so a stale mihomo capability can never bootstrap
     # the runner while the file the plist executes is missing/unusable.
-    if not context_mod.resolve_runtime_binary(layout):
+    binary = context_mod.resolve_runtime_binary(layout)
+    if not binary:
         raise FailClosed(preflight_mod.MIHOMO_MISSING_REASON)
+    # Gate every start, including a start that reuses an existing config and
+    # one whose core is already running: the kernel that parses the config is
+    # the installed binary, so it must satisfy the same version floor that
+    # ``configure`` enforces before rendering.
+    if ctx.kernel_checker is not None:
+        ctx.kernel_checker(binary)
+    else:
+        config_mod.require_kernel_capability(binary, ctx.executor)
 
     launchd = ctx.launchd()
     current = launchd.state()
@@ -2614,6 +2639,14 @@ def groups(ctx: Context) -> Report:
         )
 
     rows: list[dict[str, Any]] = []
+    # The privileged report is an operator view, not a credential dump: node
+    # names can embed a subscription marker, so they are replaced by stable
+    # ``member-N`` labels before anything is printed or serialised.
+    known: list[str] = []
+    for candidate in [*names, *supplement_names, *[m for spec in specs for m in spec["proxies"]]]:
+        if candidate not in known:
+            known.append(candidate)
+    anon = {name: f"member-{index + 1}" for index, name in enumerate(known)}
     for spec in specs:
         row: dict[str, Any] = dict(spec)
         if spec["uses_provider"] and spec["filter"]:
@@ -2631,14 +2664,16 @@ def groups(ctx: Context) -> Report:
         members: dict[str, bool | None] = {}
         for member in spec["proxies"]:
             item = controller.get(member)
-            members[member] = None if item is None else bool(item.get("alive"))
+            flag = item.get("alive") if item is not None else None
+            members[anon.get(member, "member-?")] = flag if isinstance(flag, bool) else None
         if members:
             row["members_alive"] = members
         item = controller.get(spec["name"])
         if item is not None:
-            row["now"] = item.get("now")
+            now = item.get("now")
+            row["now"] = anon.get(now, "member-?") if now is not None else None
             alive = item.get("alive")
-            row["alive"] = None if alive is None else bool(alive)
+            row["alive"] = alive if isinstance(alive, bool) else None
         rows.append(row)
         report.add(_group_line(row))
     report.data["groups"] = rows
@@ -2826,18 +2861,27 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
     report = Report(command="uninstall")
     layout = ctx.layout
     stopped = stop(ctx, quiet=True)
+    shutdown_failures: list[str] = []
     if stopped.status == "FAILED":
+        shutdown_failures.append("core stop")
         report.warn("stop did not fully confirm; uninstall continues but check for an orphan core")
     # ``stop`` already disables (and reads the override back); repeat explicitly
     # so uninstall never leaves an enabled override behind even if the job was
-    # not loaded.
-    ctx.launchd().disable()
+    # not loaded.  A disable that cannot be confirmed is a shutdown failure,
+    # not something to swallow.
+    try:
+        ctx.launchd().disable()
+        if not ctx.launchd().is_disabled():
+            shutdown_failures.append("core disable")
+            report.warn("the persistent disable override was not confirmed")
+    except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
+        shutdown_failures.append("core disable")
+        report.warn("core disable failed: " + _failure_reason(exc))
 
     # The boot entry must go too: an enabled boot-switch whose plist was deleted
     # would try to run a missing program at every boot.  Both steps are best
     # effort here (uninstall must keep removing files even if launchd refuses)
     # but they are reported, and a failed shutdown makes the result incomplete.
-    shutdown_failures: list[str] = []
     boot = _boot_launchd(ctx)
     try:
         boot.bootout()
@@ -2889,15 +2933,26 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
         if remove_if_present(path):
             removed.append(path)
 
-    discard(layout.plist)
-    discard(layout.boot_plist)
-    discard(layout.feishu_sync_plist)
-    discard(layout.xigua_ippool_plist)
-    discard(layout.node_pipeline_plist)
-    discard(layout.snapshot_plist)
-    # A successful uninstall leaves no root-owned diagnostics snapshot behind
-    # (a non-root reader would otherwise trust a stale deployment forever).
-    discard(layout.diagnostics_snapshot)
+    # A shutdown that could not be confirmed keeps the plists (the retry
+    # assets): deleting them would strand an enabled job whose program is gone,
+    # and a future uninstall could no longer stop it.  The diagnostics snapshot
+    # is published by its own job, so it is only removed when the whole
+    # teardown was clean - otherwise the job would instantly recreate it.
+    if not shutdown_failures:
+        discard(layout.plist)
+        discard(layout.boot_plist)
+        discard(layout.feishu_sync_plist)
+        discard(layout.xigua_ippool_plist)
+        discard(layout.node_pipeline_plist)
+        discard(layout.snapshot_plist)
+        # A successful uninstall leaves no root-owned diagnostics snapshot
+        # behind (a non-root reader would otherwise trust a stale deployment).
+        discard(layout.diagnostics_snapshot)
+    else:
+        report.warn(
+            "plists and diagnostics snapshot kept so this uninstall can be retried "
+            "after the leftover core/launchd state is resolved"
+        )
     discard(layout.cli_entry)
     discard(layout.switch_entry)
     discard(layout.libexec)

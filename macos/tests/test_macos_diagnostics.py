@@ -229,6 +229,78 @@ def test_snapshot_reader_rejects_an_oversized_file(tmp_path):
         )
 
 
+def test_snapshot_reader_refuses_a_fifo_without_blocking(tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX FIFO semantics")
+    ctx = _setup(tmp_path)
+    _write(ctx, _collect(ctx))
+    path = os.path.join(ctx.layout.diagnostics_dir, "fifo.json")
+    os.mkfifo(path)
+
+    with pytest.raises(FailClosed, match="non-regular"):
+        diagnostics.read_snapshot(path, expected_uid=os.getuid(), now=STAMP)
+
+
+def test_snapshot_reader_refuses_a_symlinked_parent_chain(tmp_path):
+    if os.name == "nt":
+        pytest.skip("symlink semantics are POSIX-only")
+    ctx = _setup(tmp_path)
+    _write(ctx, _collect(ctx))
+    real = ctx.layout.diagnostics_dir
+    moved = real + ".real"
+    os.rename(real, moved)
+    os.symlink(moved, real)
+
+    with pytest.raises(FailClosed, match="unsafe parent directory"):
+        diagnostics.read_snapshot(
+            ctx.layout.diagnostics_snapshot, expected_uid=os.getuid(), now=STAMP
+        )
+
+
+def test_snapshot_writer_refuses_a_special_target(tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX FIFO semantics")
+    ctx = _setup(tmp_path)
+    os.makedirs(ctx.layout.diagnostics_dir, exist_ok=True)
+    os.mkfifo(ctx.layout.diagnostics_snapshot)
+
+    with pytest.raises(FailClosed, match="non-regular target"):
+        diagnostics.write_snapshot(ctx.layout, _collect(ctx), require_root_owner=False)
+
+
+def test_snapshot_writer_refuses_a_symlinked_parent_chain(tmp_path):
+    if os.name == "nt":
+        pytest.skip("symlink semantics are POSIX-only")
+    ctx = _setup(tmp_path)
+    real = ctx.layout.support
+    moved = real + "-real"
+    os.rename(real, moved)
+    os.symlink(moved, real)
+
+    with pytest.raises(FailClosed, match="unsafe .* directory"):
+        diagnostics.write_snapshot(ctx.layout, _collect(ctx), require_root_owner=False)
+
+
+def test_string_alive_is_not_liveness_evidence(tmp_path):
+    """A string "false" (or "true") is not a JSON boolean; it degrades."""
+    ctx = _setup(tmp_path)
+
+    class _StringyController(FakeController):
+        def proxies(self, **_kwargs):
+            payload = super().proxies()
+            payload["proxies"]["AUTO-FOREIGN"]["alive"] = "false"
+            payload["proxies"]["GPT"]["alive"] = "true"
+            return payload
+
+    ctx.controller_factory = lambda _secret: _StringyController()
+    document = _collect(ctx)
+    rows = {row["name"]: row for row in document["groups"]}
+    assert rows["AUTO-FOREIGN"]["alive"] is None
+    assert rows["GPT"]["alive"] is None
+    assert document["health"]["state"] != "OK"
+    assert diagnostics.REASON_LIVENESS_MISSING in document["health"]["reasons"]
+
+
 def test_snapshot_writer_rejects_an_unsafe_directory(tmp_path):
     ctx = _setup(tmp_path)
     os.makedirs(ctx.layout.diagnostics_dir, exist_ok=True)
@@ -347,7 +419,7 @@ def test_non_root_diagnostics_fail_closed_on_a_stale_snapshot(tmp_path):
     code, _out, err = _run_json(ctx, ["status"])
 
     assert code != 0
-    assert "stale" in err
+    assert "reason=fail_closed" in err
     assert SECRET not in err
 
 
@@ -460,7 +532,14 @@ def test_ok_verdict_without_evidence_is_rejected(tmp_path):
     forged = deepcopy(document)
     for row in forged["providers"]:
         row["alive"] = 0
+        forged["endpoint_health"]["providers"][row["name"]] = "empty"
     with pytest.raises(FailClosed, match="all-dead provider"):
+        diagnostics.validate_document(forged)
+
+    forged = deepcopy(document)
+    for row in forged["providers"]:
+        row["alive"] = 0
+    with pytest.raises(FailClosed, match="ok endpoint with no alive node"):
         diagnostics.validate_document(forged)
 
     forged = deepcopy(document)

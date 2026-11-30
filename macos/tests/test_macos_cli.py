@@ -62,7 +62,7 @@ def test_mutating_command_refuses_a_concurrent_instance(tmp_path, command):
         holder.release()
 
     assert code == ExitCode.FAIL_CLOSED
-    assert "lifecycle lock" in stderr.getvalue()
+    assert "reason=fail_closed" in stderr.getvalue()
     assert "Traceback" not in stderr.getvalue()
 
 
@@ -119,6 +119,32 @@ def test_restart_holds_the_lock_across_stop_and_start(tmp_path):
     assert code == 0
     assert flock.calls.count(LOCK_EX | LOCK_NB) == 1
     assert flock.calls[-1] & LOCK_UN
+
+
+def test_exception_text_never_reaches_stderr(tmp_path, monkeypatch):
+    """MpmError messages can embed a URL/node/canary; only a fixed reason code
+    is printed, and the generic guard never prints the exception at all."""
+    from mpm_common.errors import FailClosed
+
+    ctx = _context(tmp_path, FakeFlock())
+    canary = "canary-" + "9" * 32
+    monkeypatch.setattr(
+        lifecycle, "configure", lambda *_a, **_k: (_ for _ in ()).throw(FailClosed(canary))
+    )
+    stderr = io.StringIO()
+    code = _run(ctx, ["configure", "--root", str(tmp_path), "--quiet"], stderr=stderr)
+
+    assert code == ExitCode.FAIL_CLOSED
+    assert stderr.getvalue() == "[FAIL] reason=fail_closed\n"
+
+    def explode(*_a, **_k):
+        raise ValueError(canary)
+
+    monkeypatch.setattr(lifecycle, "configure", explode)
+    stderr = io.StringIO()
+    code = _run(ctx, ["configure", "--root", str(tmp_path), "--quiet"], stderr=stderr)
+    assert code == 1
+    assert stderr.getvalue() == "[FAIL] reason=internal\n"
 
 
 def _sequence(*observations):

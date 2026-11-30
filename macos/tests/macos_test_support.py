@@ -128,6 +128,7 @@ class FakeController:
         alive: int = 3,
         reachable: bool = True,
         group_alive: dict | None = None,
+        probe_time: float | None = None,
     ) -> None:
         self._version = version
         self._node_count = node_count
@@ -138,8 +139,19 @@ class FakeController:
             if group_alive is not None
             else {"AUTO-FOREIGN": True, "GPT": True}
         )
+        self.probe_time = probe_time
         self.healthchecks: list[str] = []
         self.healthcheck_timeouts: list[float | None] = []
+
+    def _history(self) -> list[dict]:
+        import datetime
+        import time
+
+        moment = self.probe_time if self.probe_time is not None else time.time()
+        stamp = datetime.datetime.fromtimestamp(
+            moment, datetime.timezone.utc
+        ).isoformat().replace("+00:00", "Z")
+        return [{"time": stamp, "delay": 10}]
 
     def version(self, *, timeout: float | None = None) -> dict:
         if not self._reachable:
@@ -162,12 +174,17 @@ class FakeController:
         return {"providers": {"subscription": {"all": nodes}}}
 
     def proxies(self, *, timeout: float | None = None) -> dict:
+        history = self._history()
         proxies = {
-            f"node-{index}": {"alive": index < self._alive}
+            f"node-{index}": {
+                "alive": index < self._alive,
+                "history": history,
+                "extra": {"https://www.gstatic.com/generate_204": {"history": history}},
+            }
             for index in range(self._node_count)
         }
         for name, alive in self.group_alive.items():
-            proxies[name] = {"alive": alive, "type": "Fallback"}
+            proxies[name] = {"alive": alive, "type": "Fallback", "history": history}
         return {"proxies": proxies}
 
 
