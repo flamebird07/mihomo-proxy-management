@@ -52,6 +52,8 @@ class _NowController(FakeController):
         payload["proxies"]["AUTO-FOREIGN"]["now"] = self.selected
         payload["proxies"]["GPT"]["now"] = self.selected
         payload["proxies"]["GPT"]["now"] = "GPT-US"
+        payload["proxies"]["AUTO-FOREIGN"]["all"] = [self.selected]
+        payload["proxies"]["GPT"]["all"] = ["GPT-US"]
         payload["proxies"]["GPT-US"] = payload["proxies"]["node-0"]
         payload["proxies"][self.selected] = payload["proxies"]["node-0"]
         selected = payload["proxies"][self.selected]
@@ -402,6 +404,55 @@ def test_group_probe_evidence_is_bound_to_selected_member_and_endpoint():
     future = {**base, "node-a": {"extra": {endpoint: {"history": [
         {"time": "1970-01-01T00:16:40.500Z", "delay": 2}]}}}}
     assert diagnostics._group_rows(spec, ["node-a"], future, now=1000.0)[0]["alive"] is None
+
+
+def test_provider_api_member_evidence_requires_current_group_membership():
+    """Use Mihomo's /proxies group and /providers/proxies response shapes."""
+    endpoint = "https://cursor.com/"
+    specs = [{"name": "AUTO-FOREIGN", "type": "url-test", "uses_provider": True,
+              "filter": ".*", "proxies": ["REJECT"], "url": endpoint}]
+    # /proxies: a real group's all/now/testUrl fields.
+    proxies_api = {"AUTO-FOREIGN": {"all": ["provider-only"], "now": "provider-only",
+                                  "testUrl": endpoint, "alive": True}}
+    # /providers/proxies: node exists here, not in /proxies, with URL keyed extra history.
+    providers_api = {"providers": {"cursor-gateway": {"proxies": [{
+        "name": "provider-only", "alive": True,
+        "extra": {endpoint: {"history": [{"time": _iso(990), "delay": 12}]}}} ]}}}
+    node = providers_api["providers"]["cursor-gateway"]["proxies"][0]
+    rows = diagnostics._group_rows(specs, [], proxies_api, now=1000.0,
+                                   provider_nodes={node["name"]: node})
+    assert rows[0]["alive"] is True
+    assert rows[0]["probed_age"] == 10.0
+
+    no_longer_member = {"AUTO-FOREIGN": {**proxies_api["AUTO-FOREIGN"], "all": []}}
+    rows = diagnostics._group_rows(specs, [], no_longer_member, now=1000.0,
+                                   provider_nodes={node["name"]: node})
+    assert rows[0]["alive"] is None
+    missing_members = {"AUTO-FOREIGN": {"now": "provider-only", "testUrl": endpoint,
+                                        "alive": True}}
+    rows = diagnostics._group_rows(specs, [], missing_members, now=1000.0,
+                                   provider_nodes={node["name"]: node})
+    assert rows[0]["alive"] is None
+
+    unknown_url = [{**specs[0], "url": None}]
+    rows = diagnostics._group_rows(unknown_url, [], proxies_api, now=1000.0,
+                                   provider_nodes={node["name"]: node})
+    assert rows[0]["alive"] is None
+
+
+def test_probe_latest_timestamp_keeps_nanosecond_order():
+    endpoint = "https://probe.example/"
+    history = [
+        {"url": endpoint, "time": "1970-01-01T00:16:40.000000001Z", "delay": 12},
+        {"url": endpoint, "time": "1970-01-01T00:16:40.000000002Z", "delay": 0},
+    ]
+    item = {"now": "node-a", "alive": True,
+            "all": ["node-a"], "testUrl": endpoint}
+    node = {"alive": True, "extra": {endpoint: {"history": history}}}
+    spec = [{"name": "AUTO-FOREIGN", "type": "url-test", "uses_provider": True,
+             "filter": ".*", "proxies": [], "url": endpoint}]
+    assert diagnostics._group_rows(spec, [], {"AUTO-FOREIGN": item}, now=1000.0,
+                                   provider_nodes={"node-a": node})[0]["alive"] is None
 
 
 def test_future_probe_is_not_liveness_evidence(tmp_path):

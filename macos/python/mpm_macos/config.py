@@ -561,8 +561,8 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
                 "proxies": [FAIL_CLOSED_MEMBER],
                 "empty-fallback": "REJECT",
                 "hidden": True,
-                "url": GPT_URL,
-                "expected-status": 200,
+                "url": CURSOR_PROBES[group_name][0],
+                "expected-status": CURSOR_PROBES[group_name][1],
                 "interval": 300,
                 "timeout": 8000,
                 "lazy": False,
@@ -578,6 +578,8 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
                 "type": "fallback",
                 "proxies": [FAIL_CLOSED_MEMBER, *leaves],
                 "empty-fallback": "REJECT",
+                "url": CURSOR_PROBES[group_name][0],
+                "expected-status": CURSOR_PROBES[group_name][1],
             },
         )
 
@@ -637,7 +639,7 @@ def _in_cidr(value: str, cidr: str) -> bool:
 
 
 def _first_domain_rule(rules: list[str], host: str) -> tuple[int, str] | None:
-    """First rule that matches ``host`` by domain semantics (GEOSITE ignored)."""
+    """First concrete domain rule; category rules are handled by ordering audit."""
     host = host.lower()
     for index, rule in enumerate(rules):
         parts = [part.strip() for part in rule.split(",")]
@@ -794,6 +796,12 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
                 require(target == "VIETNAM", f"rules[{index}] {value} must route VIETNAM")
             if value in {"superboss.cc", "jinritemai.com"}:
                 require(target == "DIRECT", f"rules[{index}] {value} must route DIRECT")
+            if value in {"api.chatgpt.com", "api.tiktok.com"}:
+                required = "GPT" if value == "api.chatgpt.com" else "VIETNAM"
+                require(target == required, f"rules[{index}] {value} must route {required}")
+            if value in {"chatgpt.com", "tiktok.com"}:
+                required = "GPT" if value == "chatgpt.com" else "VIETNAM"
+                require(target == required, f"rules[{index}] {value} must route {required}")
             if any(value == domain or value.endswith("." + domain) or domain.endswith("." + value)
                    for domain in _cursor_suffix_domains()):
                 require(target == "CURSOR", f"rules[{index}] overlapping Cursor suffix must target CURSOR")
@@ -935,6 +943,14 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
             found is not None and found[1] == expected,
             f"first match for {host} must be {expected}",
         )
+    for category, protected in (("google", "DOMAIN-SUFFIX,chatgpt.com,GPT"),):
+        positions = [i for i, rule in enumerate(rules)
+                     if len(_rule_parts(rule)) >= 3
+                     and _rule_parts(rule)[0].upper() == "GEOSITE"
+                     and _rule_parts(rule)[1].lower() == category]
+        if positions:
+            require(protected in rules and rules.index(protected) < min(positions),
+                    f"{protected} must precede shadowing GEOSITE,{category} rules")
     for host in _CURSOR_SAMPLE_HOSTS:
         found = _first_domain_rule(rules, host)
         require(found is not None, f"{host} must match a rule")
@@ -1116,21 +1132,20 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         require("DIRECT" not in (group.get("proxies") or []), f"{name} must never contain DIRECT")
         require("use" not in group, f"{name} must not expose raw provider nodes")
         require("filter" not in group, f"{name} must not carry a group-level filter")
-        for field_name in ("url", "expected-status", "interval", "timeout", "lazy"):
-            require(
-                field_name not in group,
-                f"{name} must not carry a group-level {field_name} "
-                "(the endpoint provider owns the probe)",
-            )
+        require(group.get("url") == url, f"{name} probe URL drifted")
+        require(group.get("expected-status") == status, f"{name} probe status drifted")
         require(group.get("empty-fallback") == "REJECT", f"{name} must reject an empty pool")
         for leaf, region in zip(leaves, ("US", "JP", "OTHER")):
             leaf_group = groups.get(leaf)
             require(isinstance(leaf_group, dict), f"missing hidden regional leaf {leaf}")
             require(leaf_group.get("type") == "url-test", f"{leaf} must be url-test")
             require(leaf_group.get("hidden") is True, f"{leaf} must be hidden")
-            require(leaf_group.get("url") == GPT_URL, f"{leaf} probe URL drifted")
-            require(leaf_group.get("expected-status") == 200, f"{leaf} probe status drifted")
+            require(leaf_group.get("url") == url, f"{leaf} probe URL drifted")
+            require(leaf_group.get("expected-status") == status, f"{leaf} probe status drifted")
             require(leaf_group.get("interval") == 300, f"{leaf} probe interval drifted")
+            require(leaf_group.get("timeout") == 8000, f"{leaf} probe timeout drifted")
+            require(leaf_group.get("lazy") is False, f"{leaf} probe lazy drifted")
+            require(leaf_group.get("max-failed-times") == 3, f"{leaf} max-failed-times drifted")
             require(leaf_group.get("use") == [provider_name], f"{leaf} must use only {provider_name}")
             require(leaf_group.get("proxies") == [FAIL_CLOSED_MEMBER], f"{leaf} must lead with REJECT")
             require(leaf_group.get("empty-fallback") == "REJECT", f"{leaf} must reject an empty pool")

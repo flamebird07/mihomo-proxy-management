@@ -2900,8 +2900,14 @@ def update_sources(
 def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Report:
     report = Report(command="uninstall")
     layout = ctx.layout
-    stopped = stop(ctx, quiet=True)
     shutdown_failures: list[str] = []
+    try:
+        stopped = stop(ctx, quiet=True)
+    except Exception as exc:  # noqa: BLE001 - uncertain launchd state keeps purge assets
+        stopped = Report(command="stop")
+        stopped.status = "FAILED"
+        shutdown_failures.append("core stop query")
+        report.warn("stop state could not be confirmed; uninstall keeps retry assets")
     if stopped.status == "FAILED":
         shutdown_failures.append("core stop")
         report.warn("stop did not fully confirm; uninstall continues but check for an orphan core")

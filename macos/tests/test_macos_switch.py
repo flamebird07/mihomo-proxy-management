@@ -850,8 +850,22 @@ def test_unknown_identity_with_confirmed_stop_allows_nextin_with_warning(tmp_pat
 
     assert report.status == "OK"
     assert ctx.executor.connected is True
-    assert "cannot be identified" in ctx.err.getvalue()
+    assert "stop reported warnings (details withheld)" in ctx.err.getvalue()
+    assert "cannot be identified" not in ctx.err.getvalue()
     assert "[WARN]" in ctx.err.getvalue()
+
+
+def test_root_rollback_withholds_untrusted_stop_diagnostics(tmp_path, monkeypatch):
+    ctx = _root_ctx(tmp_path, connected=False)
+    secret = "SYNTHETIC" + "-ROLLBACK-ERROR"
+    report = lifecycle.Report(command="stop")
+    report.status = "FAILED"
+    report.warnings = [secret]
+    report.data["stop_outcome"] = {"safe": False, "errors": [secret]}
+    monkeypatch.setattr(lifecycle, "stop", lambda *_a, **_k: report)
+    assert switch._root_rollback(ctx, name="Nextin", uid=501, user="tester") is False
+    assert secret not in ctx.err.getvalue()
+    assert "stop_unconfirmed" in ctx.err.getvalue()
 
 
 def test_project_mihomo_still_listening_blocks_nextin(tmp_path):
@@ -1978,6 +1992,7 @@ def test_user_phase_recovery_resends_a_start_that_was_ignored(tmp_path):
     """
     ctx = _ctx(tmp_path, connected=False)
     ctx.executor = StartIgnoredVpn(connected=False, teardown_polls=2, stall_polls=12)
+    LaunchdHarness(ctx.executor)
 
     report = switch.switch_to_mihomo(
         ctx,

@@ -31,6 +31,7 @@ import os
 import re
 import stat
 import time
+from decimal import Decimal
 from typing import Any
 
 from mpm_common import policy
@@ -272,6 +273,7 @@ def collect_snapshot(ctx: Any, *, now: float | None = None) -> dict[str, Any]:
 
     controller = {"reachable": False, "version": None}
     proxies: dict[str, Any] = {}
+    provider_nodes: dict[str, dict[str, Any]] = {}
     provider_rows: list[dict[str, Any]] = []
     endpoint_states: dict[str, str] = {}
     try:
@@ -287,6 +289,15 @@ def collect_snapshot(ctx: Any, *, now: float | None = None) -> dict[str, Any]:
             table = payload.get("proxies") if isinstance(payload, dict) else None
             if isinstance(table, dict):
                 proxies = {str(name): item for name, item in table.items() if isinstance(item, dict)}
+            provider_payload = client.providers()
+            provider_table = provider_payload.get("providers", {}) if isinstance(provider_payload, dict) else {}
+            if isinstance(provider_table, dict):
+                for provider in provider_table.values():
+                    if not isinstance(provider, dict):
+                        continue
+                    for node in provider.get("proxies", []) or []:
+                        if isinstance(node, dict) and isinstance(node.get("name"), str):
+                            provider_nodes[node["name"]] = node
             provider_rows, endpoint_states = _provider_summary(client, proxies)
             controller["reachable"] = True
         except (ControllerError, FailClosed, OSError, ValueError):
@@ -300,7 +311,7 @@ def collect_snapshot(ctx: Any, *, now: float | None = None) -> dict[str, Any]:
             endpoint_states = {}
             reasons.append(REASON_CONTROLLER_UNREACHABLE)
 
-    groups = _group_rows(specs, names, proxies, now=now if now is not None else time.time())
+    groups = _group_rows(specs, names, proxies, now=now if now is not None else time.time(), provider_nodes=provider_nodes)
 
     from .lifecycle import REQUIRED_HEALTHY_GROUPS
 
@@ -387,8 +398,8 @@ def _probe_stamp(value: Any, *, now: float, endpoint: str | None = None) -> floa
     """
     if not isinstance(value, list):
         return None
-    newest: float | None = None
-    newest_result: float | None = None
+    newest: int | None = None
+    newest_result: int | None = None
     for entry in value:
         if not isinstance(entry, dict):
             continue
@@ -398,17 +409,25 @@ def _probe_stamp(value: Any, *, now: float, endpoint: str | None = None) -> floa
         if not isinstance(raw, str):
             continue
         try:
-            moment = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            frac = re.search(r"\.(\d+)(?:Z|[+-]\d\d:\d\d)$", raw)
+            fraction = ((frac.group(1) + "000000000")[:9] if frac else "000000000")
+            normalized = re.sub(r"\.(\d+)(?=Z|[+-]\d\d:\d\d$)", "", raw)
+            moment = datetime.datetime.fromisoformat(normalized.replace("Z", "+00:00"))
         except ValueError:
             continue
-        stamp = moment.timestamp()
-        if stamp > now:
+        stamp = int(moment.timestamp()) * 1_000_000_000 + int(fraction)
+        if stamp > _epoch_ns(now):
             continue
         if newest is None or stamp > newest:
             newest = stamp
             delay = entry.get("delay")
             newest_result = stamp if isinstance(delay, int) and not isinstance(delay, bool) and delay > 0 else None
     return newest_result
+
+
+def _epoch_ns(value: float) -> int:
+    """Convert the caller's decimal epoch value without binary-float rounding."""
+    return int(Decimal(str(value)) * Decimal(1_000_000_000))
 
 
 def _row_probe_stamp(item: dict[str, Any], *, now: float, endpoint: str | None = None) -> float | None:
@@ -435,6 +454,8 @@ def _group_evidence(item: dict[str, Any], *, now: float, endpoint: str | None = 
     member look alive whenever any *other* member had probed recently - the
     exact false-OK the verdict must never produce.
     """
+    if not endpoint:
+        return None
     return _row_probe_stamp(item, now=now, endpoint=endpoint)
 
 
@@ -444,8 +465,11 @@ def _filtered_members(names: list[str], pattern: str) -> list[str]:
 
 
 def _group_rows(
-    specs: list[dict[str, Any]], names: list[str], proxies: dict[str, Any], *, now: float
+    specs: list[dict[str, Any]], names: list[str], proxies: dict[str, Any], *, now: float,
+    provider_nodes: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
+    api_provider_response = provider_nodes is not None
+    provider_nodes = provider_nodes or {}
     rows: list[dict[str, Any]] = []
     for spec in specs:
         name = spec.get("name")
@@ -472,20 +496,32 @@ def _group_rows(
         }
         item = proxies.get(name)
         if isinstance(item, dict):
+            api_all = item.get("all")
+            if isinstance(api_all, list):
+                members = [str(member) for member in api_all]
             selected = item.get("now")
             if isinstance(selected, str) and selected in members:
                 row["now"] = f"member-{members.index(selected) + 1}"
             # The active group's own history is not evidence for its selected
             # provider member. Bind liveness to that member and this group's URL.
             selected_item = proxies.get(selected) if isinstance(selected, str) else None
-            stamp = (
-                _group_evidence(selected_item, now=now, endpoint=spec.get("url"))
-                if isinstance(selected_item, dict) and selected in members else None
+            if selected_item is None and isinstance(selected, str):
+                selected_item = provider_nodes.get(selected)
+            endpoint = spec.get("url")
+            if api_provider_response and item.get("testUrl") != endpoint:
+                endpoint = None
+            member_confirmed = (
+                not api_provider_response
+                or isinstance(api_all, list) and isinstance(selected, str) and selected in api_all
             )
-            if stamp is not None and stamp <= now:
+            stamp = (
+                _group_evidence(selected_item, now=now, endpoint=endpoint)
+                if member_confirmed and isinstance(selected_item, dict) and selected in members else None
+            )
+            if stamp is not None and stamp <= _epoch_ns(now):
                 # A future stamp is not current evidence; ``_probe_stamp``
                 # already drops it, and the age is never clamped to 0.
-                row["probed_age"] = now - stamp
+                row["probed_age"] = now - stamp / 1_000_000_000
             # ``alive`` must be a real JSON boolean *and* be backed by a recent
             # probe.  A string "false", a bare 1, or an alive flag with no
             # history is not evidence and is published as unknown, which

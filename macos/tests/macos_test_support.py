@@ -190,6 +190,9 @@ class FakeController:
             )
             proxies[name] = {
                 "alive": alive, "type": "Fallback",
+                "all": ["node-0"] if self._node_count else [],
+                "now": "node-0" if self._node_count else "",
+                "testUrl": group_url,
                 "history": [{**entry, "url": group_url} for entry in history],
             }
         return {"proxies": proxies}
@@ -365,7 +368,7 @@ class LaunchdHarness:
         target = _target_label(argv)
         if target == BOOT_LABEL:
             if not self.boot_loaded:
-                return (113, "", f'Could not find service "{BOOT_LABEL}"')
+                return (113, "", f'Could not find service "{BOOT_LABEL}" in domain for system')
             if self.boot_running:
                 # time passes between two launchctl observations: advance the
                 # simulated RunAtLoad process before reporting its state
@@ -374,21 +377,21 @@ class LaunchdHarness:
             return (0, f"state = {state}\n\tlast exit code = 0\n", "")
         if target == FEISHU_LABEL:
             if not self.feishu_loaded:
-                return (113, "", f'Could not find service "{FEISHU_LABEL}"')
+                return (113, "", f'Could not find service "{FEISHU_LABEL}" in domain for system')
             state = "running" if self.feishu_running else "not running"
             return (0, f"state = {state}\n\tlast exit code = 0\n", "")
         if target == NODE_LABEL:
             if not self.node_loaded:
-                return (113, "", f'Could not find service "{NODE_LABEL}"')
+                return (113, "", f'Could not find service "{NODE_LABEL}" in domain for system')
             state = "running" if self.node_running else "not running"
             return (0, f"state = {state}\n\tlast exit code = 0\n", "")
         if target == SNAPSHOT_LABEL:
             if not self.snapshot_loaded:
-                return (113, "", f'Could not find service "{SNAPSHOT_LABEL}"')
+                return (113, "", f'Could not find service "{SNAPSHOT_LABEL}" in domain for system')
             state = "running" if self.snapshot_running else "not running"
             return (0, f"state = {state}\n\tlast exit code = 0\n", "")
         if not self.loaded:
-            return (113, "", 'Could not find service "com.mihomo-proxy-management.core"')
+            return (113, "", 'Could not find service "com.mihomo-proxy-management.core" in domain for system')
         if self.running:
             return (0, f"state = running\n\tpid = {self.pid or 4242}\n", "")
         return (0, "state = not running\n\tlast exit code = 0\n", "")

@@ -384,14 +384,19 @@ def test_cursor_groups_use_hidden_region_leaves_and_provider_owned_probes():
         assert group["type"] == "fallback"
         assert group["proxies"] == ["REJECT", *leaves]
         assert "use" not in group
-        for key in ("filter", "url", "expected-status", "interval", "timeout", "lazy"):
+        for key in ("filter", "interval", "timeout", "lazy"):
             assert key not in group
+        assert group["url"] == url
+        assert group["expected-status"] == status
         assert group["empty-fallback"] == "REJECT"
         for leaf, region in zip(leaves, ("US", "JP", "OTHER")):
             regional = groups[leaf]
             assert regional["type"] == "url-test"
             assert regional["hidden"] is True
-            assert regional["url"] == config.GPT_URL
+            assert regional["url"] == url
+            assert regional["timeout"] == 8000
+            assert regional["lazy"] is False
+            assert regional["max-failed-times"] == 3
             assert regional["proxies"] == ["REJECT"]
             assert regional["empty-fallback"] == "REJECT"
             assert regional["use"] == [provider_name]
@@ -450,8 +455,24 @@ def test_cursor_region_priority_and_unknown_history_fail_closed():
     assert all(groups[name]["type"] == "url-test" for name in parent["proxies"][1:])
     assert all(groups[name]["proxies"] == ["REJECT"] for name in parent["proxies"][1:])
     for leaf in parent["proxies"][1:]:
-        assert groups[leaf]["url"] == config.GPT_URL
+        assert groups[leaf]["url"] == config.CURSOR_PROBES["CURSOR"][0]
         assert groups[leaf]["expected-status"] == 200
+
+
+def test_cursor_automatic_and_fixed_routes_share_business_probe_gate():
+    """Rendered kernel groups must gate every choice on the provider endpoint."""
+    document = yaml.safe_load(_render("tun"))
+    groups = {group["name"]: group for group in document["proxy-groups"]}
+    for name, (url, status, _interval) in config.CURSOR_PROBES.items():
+        # Automatic selection is the parent fallback; fixed selection of a
+        # regional bucket still passes through the same endpoint url-test leaf.
+        parent = groups[name]
+        assert (parent["url"], parent["expected-status"]) == (url, status)
+        for region in ("US", "JP", "OTHER"):
+            leaf = groups[f"{name}-{region}"]
+            assert (leaf["url"], leaf["expected-status"]) == (url, status)
+            assert leaf["type"] == "url-test"
+            assert leaf["proxies"] == ["REJECT"]
 
 
 def test_cursor_audit_rejects_drift():
@@ -484,6 +505,29 @@ def test_cursor_audit_rejects_drift():
     broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
     with pytest.raises(config.RenderError):
         config.audit(broken, mode="tun")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("url", "https://wrong.example/"), ("timeout", 7), ("lazy", True),
+    ("max-failed-times", 9),
+])
+def test_cursor_audit_rejects_leaf_probe_parameter_drift(field, value):
+    document = yaml.safe_load(_render("tun"))
+    leaf = next(g for g in document["proxy-groups"] if g["name"] == "CURSOR-US")
+    leaf[field] = value
+    with pytest.raises(config.RenderError):
+        config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("url", "https://wrong.example/"), ("expected-status", 201),
+])
+def test_cursor_audit_rejects_parent_success_gate_drift(field, value):
+    document = yaml.safe_load(_render("tun"))
+    parent = next(g for g in document["proxy-groups"] if g["name"] == "CURSOR")
+    parent[field] = value
+    with pytest.raises(config.RenderError):
+        config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
 
 
 def test_cursor_source_combinations_valid_nodes_and_supplement():
@@ -740,6 +784,18 @@ def test_audit_rejects_a_shadowing_direct_rule():
     broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
     with pytest.raises(config.RenderError):
         config.audit(broken, mode="tun")
+
+
+@pytest.mark.parametrize("rule", [
+    "GEOSITE,google,GPT",
+    "DOMAIN-SUFFIX,api.chatgpt.com,DIRECT",
+    "DOMAIN-SUFFIX,api.tiktok.com,DIRECT",
+])
+def test_audit_rejects_protected_rule_shadowing_inserted_at_second(rule):
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].insert(1, rule)
+    with pytest.raises(config.RenderError):
+        config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
 
 
 def test_audit_rejects_kernel_semantics_bypasses():

@@ -1171,15 +1171,13 @@ def _root_rollback(
         outcome = stopped_report.data.get("stop_outcome") or {}
         stopped = bool(outcome.get("safe")) and stopped_report.status != "FAILED"
         outcome_errors = [str(item) for item in outcome.get("errors") or []]
-        for warning in stopped_report.warnings:
-            ctx.err.write(sanitize("[WARN] stop: " + warning + "\n"))
+        if stopped_report.warnings:
+            ctx.err.write("[WARN] stop reported warnings (details withheld)\n")
     except Exception as exc:  # noqa: BLE001 - keep going: VPN is the priority
-        ctx.err.write(
-            sanitize("[WARN] stop during rollback failed: " + _reason(exc)) + "\n"
-        )
+        ctx.err.write("[WARN] stop during rollback failed (reason=stop_failed)\n")
     if not stopped:
-        for detail in outcome_errors[:4]:
-            ctx.err.write(sanitize("[FAIL] stop not confirmed: " + detail + "\n"))
+        if outcome_errors:
+            ctx.err.write("[FAIL] stop not confirmed (reason=stop_unconfirmed)\n")
         ctx.err.write(
             sanitize(
                 f"[FAIL] mihomo is not confirmed stopped; not starting {name}\n"
@@ -1562,11 +1560,10 @@ def launchd_loaded(ctx: lifecycle.Context) -> bool | None:
     except Exception:  # noqa: BLE001 - unknown, never "not loaded"
         return None
     text = (result.stdout or "") + (result.stderr or "")
-    if result.returncode == 0:
-        return parse_print(text, label=launchd.label, returncode=0).loaded
-    if "could not find service" in text.lower():
-        return False
-    return None
+    try:
+        return parse_print(text, label=launchd.label, returncode=result.returncode).loaded
+    except Exception:  # noqa: BLE001 - an ambiguous response is unknown, never absent
+        return None
 
 
 def _recover_after_privileged_timeout(

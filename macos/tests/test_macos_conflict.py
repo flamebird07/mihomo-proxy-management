@@ -44,7 +44,7 @@ def _executor(
     executor.set("route -n get default", (0, route, ""))
     executor.set("ifconfig", (0, ifconfig, ""))
     if job_pid is None:
-        executor.set("launchctl print", (113, "", "Could not find service"))
+        executor.set("launchctl print", (113, "", f'Could not find service "{conflict.LABEL}" in domain for system'))
     else:
         executor.set("launchctl print", (0, f"state = running\n\tpid = {job_pid}\n", ""))
     paths = dict(ps or {})

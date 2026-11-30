@@ -48,7 +48,7 @@ _STATE = re.compile(r"^\s*state\s*=\s*(?P<value>\S+)", re.MULTILINE)
 _PID = re.compile(r"^\s*pid\s*=\s*(?P<value>\d+)", re.MULTILINE)
 _LAST_EXIT = re.compile(r"^\s*last exit code\s*=\s*(?P<value>-?\d+)", re.MULTILINE)
 _PROGRAM = re.compile(r"^\s*program\s*=\s*(?P<value>.+)$", re.MULTILINE)
-_NOT_FOUND = re.compile(r"could not find service|no such process", re.IGNORECASE)
+_NOT_FOUND = re.compile(r'^Could not find service "(?P<label>[^"]+)" in domain for (?P<domain>system|user/\d+)$', re.IGNORECASE)
 _DISABLED_ENTRY = re.compile(
     r'"(?P<label>[^"]+)"\s*=>\s*(?P<value>true|false|disabled|enabled)', re.IGNORECASE
 )
@@ -89,9 +89,15 @@ def parse_print(text: str, *, label: str = LABEL, returncode: int = 0) -> Launch
     job is not loaded; it is never confused with "loaded but stopped".
     """
     payload = text or ""
-    if _NOT_FOUND.search(payload):
-        return LaunchdState(label=label, loaded=False, running=False)
+    missing = _NOT_FOUND.fullmatch(payload.strip())
+    if missing:
+        if (returncode != 0 and missing.group("label") == label
+                and missing.group("domain") == DOMAIN):
+            return LaunchdState(label=label, loaded=False, running=False)
+        raise FailClosed("launchctl print failed (reason=query)")
     if returncode != 0:
+        raise FailClosed("launchctl print failed (reason=query)")
+    if not payload.strip():
         raise FailClosed("launchctl print failed (reason=query)")
     state_match = _STATE.search(payload)
     pid_match = _PID.search(payload)
@@ -99,6 +105,8 @@ def parse_print(text: str, *, label: str = LABEL, returncode: int = 0) -> Launch
     program_match = _PROGRAM.search(payload)
     state_text = state_match.group("value") if state_match else ""
     loaded = bool(state_match or "path = " in payload)
+    if not loaded:
+        raise FailClosed("launchctl print failed (reason=query)")
     return LaunchdState(
         label=label,
         loaded=loaded,

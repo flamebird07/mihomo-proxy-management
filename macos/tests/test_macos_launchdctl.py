@@ -54,7 +54,7 @@ def test_parse_stopped_but_loaded():
 
 def test_parse_not_found():
     state = launchdctl.parse_print(
-        'Bad request.\nCould not find service "com.mihomo-proxy-management.core" in domain for system',
+        'Could not find service "com.mihomo-proxy-management.core" in domain for system',
         returncode=113,
     )
     assert state.loaded is False
@@ -64,6 +64,18 @@ def test_parse_not_found():
 def test_parse_nonzero_exit_is_not_loaded():
     with pytest.raises(Exception, match="launchctl print failed"):
         launchdctl.parse_print(RUNNING, returncode=1)
+
+
+@pytest.mark.parametrize(("text", "label", "code"), [
+    ("", LABEL, 0), ("no such process", LABEL, 113),
+    (f'Could not find service "other" in domain for system', LABEL, 113),
+    (f'Could not find service "{LABEL}" in domain for user/501', LABEL, 113),
+    (f'Could not find service "{LABEL}" in domain for system', LABEL, 0),
+    (f'error\nCould not find service "{LABEL}" in domain for system', LABEL, 113),
+])
+def test_parse_print_rejects_ambiguous_missing_responses(text, label, code):
+    with pytest.raises(FailClosed):
+        launchdctl.parse_print(text, label=label, returncode=code)
 
 
 def _launchd(executor, *, attempts=3):

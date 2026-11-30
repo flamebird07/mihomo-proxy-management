@@ -751,6 +751,23 @@ def test_uninstall_keeps_retry_assets_and_snapshot_on_failure(tmp_path, monkeypa
     assert os.path.exists(ctx.layout.snapshot_plist)
 
 
+@pytest.mark.parametrize("response", ["", "no such process", "unexpected launchctl output"])
+def test_uninstall_purge_query_ambiguity_retains_all_assets(tmp_path, response):
+    ctx, _harness, _network = _installed(tmp_path)
+    Path(ctx.layout.diagnostics_snapshot).parent.mkdir(parents=True, exist_ok=True)
+    Path(ctx.layout.diagnostics_snapshot).write_text("{}", encoding="utf-8")
+    ctx.executor.set("launchctl print", (0 if response else 0, response, ""))
+
+    report = lifecycle.uninstall(ctx, purge=True, quiet=True)
+
+    assert report.status != "OK"
+    assert not any("purge: configuration" in item for item in report.messages)
+    assert Path(ctx.layout.plist).exists()
+    assert Path(ctx.layout.snapshot_plist).exists()
+    assert Path(ctx.layout.diagnostics_snapshot).exists()
+    assert Path(ctx.layout.support).exists()
+
+
 def test_uninstall_reads_back_each_sub_job_disable(tmp_path, monkeypatch):
     """A sub-job whose disable override does not stick is a shutdown failure."""
     ctx, _harness, _network = _installed(tmp_path)

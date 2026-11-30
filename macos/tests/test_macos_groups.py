@@ -113,6 +113,8 @@ def test_groups_reports_the_current_selection(tmp_path):
         def proxies(self, **_kwargs):
             payload = super().proxies()
             payload["proxies"]["AUTO-FOREIGN"]["now"] = "香港-01"
+            payload["proxies"]["AUTO-FOREIGN"]["all"] = ["香港-01"]
+            payload["proxies"]["香港-01"] = payload["proxies"]["node-0"]
             return payload
 
     ctx = _setup(tmp_path, ["香港-01", "美国-01", "日本-01"], controller=_RecordingController())
@@ -140,6 +142,8 @@ def test_groups_from_snapshot_anonymises_the_current_selection(tmp_path):
         def proxies(self, **_kwargs):
             payload = super().proxies()
             payload["proxies"]["AUTO-FOREIGN"]["now"] = "香港-01"
+            payload["proxies"]["AUTO-FOREIGN"]["all"] = ["香港-01"]
+            payload["proxies"]["香港-01"] = payload["proxies"]["node-0"]
             return payload
 
     ctx = _setup(tmp_path, ["香港-01", "美国-01"], controller=_RecordingController())
