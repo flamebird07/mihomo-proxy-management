@@ -691,6 +691,22 @@ def test_audit_rejects_a_shadowing_direct_rule():
         config.audit(broken, mode="tun")
 
 
+def test_audit_rejects_unknown_group_member_and_provider():
+    document = yaml.safe_load(_render("tun"))
+    auto = next(g for g in document["proxy-groups"] if g["name"] == "AUTO-FOREIGN")
+    auto["proxies"] = ["MYSTERY-NODE"]
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="unknown member"):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    auto = next(g for g in document["proxy-groups"] if g["name"] == "AUTO-FOREIGN")
+    auto["use"] = ["unknown-provider"]
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="unknown provider"):
+        config.audit(broken, mode="tun")
+
+
 def test_audit_rejects_provider_probe_drift():
     document = yaml.safe_load(_render("tun"))
     document["proxy-providers"]["subscription"]["health-check"]["lazy"] = True

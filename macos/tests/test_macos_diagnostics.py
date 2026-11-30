@@ -409,3 +409,133 @@ def test_snapshot_plist_audit_rejects_drift(tmp_path):
     document["ProgramArguments"] = ["/usr/bin/python3", "-m", "mpm_macos.feishu_sync"]
     with pytest.raises(FailClosed):
         plist.audit(document)
+
+
+# ---- P1: liveness evidence and strict whitelist ---------------------------
+
+
+def _group(document, name):
+    return next(row for row in document["groups"] if row["name"] == name)
+
+
+def test_missing_liveness_evidence_degrades_instead_of_ok(tmp_path):
+    class _Unknown(FakeController):
+        def __init__(self):
+            super().__init__(group_alive={"AUTO-FOREIGN": None, "GPT": True})
+
+    document = _collect(_setup(tmp_path, controller=_Unknown()))
+    assert document["health"]["state"] == "DEGRADED"
+    assert diagnostics.REASON_LIVENESS_MISSING in document["health"]["reasons"]
+    assert _group(document, "AUTO-FOREIGN")["alive"] is None
+
+
+def test_all_dead_required_group_degrades(tmp_path):
+    class _Dead(FakeController):
+        def __init__(self):
+            super().__init__(group_alive={"AUTO-FOREIGN": False, "GPT": True})
+
+    document = _collect(_setup(tmp_path, controller=_Dead()))
+    assert document["health"]["state"] == "DEGRADED"
+    assert diagnostics.REASON_REQUIRED_GROUP_DOWN in document["health"]["reasons"]
+
+
+def test_ok_verdict_without_evidence_is_rejected(tmp_path):
+    document = _collect(_setup(tmp_path))
+
+    forged = deepcopy(document)
+    _group(forged, "AUTO-FOREIGN")["alive"] = None
+    forged["health"] = {"state": "OK", "reasons": []}
+    forged["reason"] = diagnostics.REASON_OK
+    with pytest.raises(FailClosed, match="without liveness evidence"):
+        diagnostics.validate_document(forged)
+
+    forged = deepcopy(document)
+    forged["controller"] = {"reachable": False, "version": None}
+    forged["endpoint_health"]["controller"] = "unreachable"
+    forged["health"] = {"state": "OK", "reasons": []}
+    forged["reason"] = diagnostics.REASON_OK
+    with pytest.raises(FailClosed):
+        diagnostics.validate_document(forged)
+
+    forged = deepcopy(document)
+    for row in forged["providers"]:
+        row["alive"] = 0
+    with pytest.raises(FailClosed, match="all-dead provider"):
+        diagnostics.validate_document(forged)
+
+    forged = deepcopy(document)
+    forged["health"] = {"state": "DEGRADED", "reasons": []}
+    with pytest.raises(FailClosed, match="without a reason"):
+        diagnostics.validate_document(forged)
+
+
+def test_rule_type_and_version_are_a_fixed_whitelist(tmp_path):
+    document = _collect(_setup(tmp_path))
+
+    mutated = deepcopy(document)
+    mutated["rules"]["by_type"]["EVIL"] = 1
+    with pytest.raises(FailClosed, match="unknown rule type"):
+        diagnostics.validate_document(mutated)
+
+    for bad in ("1.19.0-rc1", "v1.19.0", "01.19.34", "1.19", "1.19.34.1"):
+        mutated = deepcopy(document)
+        mutated["controller"]["version"] = bad
+        with pytest.raises(FailClosed):
+            diagnostics.validate_document(mutated)
+
+    assert diagnostics._safe_version("1.19.34") == "1.19.34"
+
+
+def test_groups_snapshot_status_follows_the_health_verdict(tmp_path):
+    class _Dead(FakeController):
+        def __init__(self):
+            super().__init__(group_alive={"AUTO-FOREIGN": False, "GPT": False})
+
+    document = _collect(_setup(tmp_path, controller=_Dead()))
+    assert document["health"]["state"] == "DEGRADED"
+    ctx = _non_root_context(tmp_path, document)
+
+    code, out, err = _run_json(ctx, ["groups", "--json"])
+    assert code == 0, err
+    assert json.loads(out)["status"] == "DEGRADED"
+    assert SECRET not in out + err
+
+
+def test_snapshot_job_failures_only_emit_fixed_reason_codes(tmp_path, monkeypatch):
+    ctx = _setup(tmp_path)
+    bait = f"{SECRET} {NODES[0]} {URL}"
+
+    def boom(_ctx):
+        raise RuntimeError("exception body: " + bait)
+
+    monkeypatch.setattr(diagnostics, "collect_snapshot", boom)
+    lines: list[str] = []
+    assert snapshot_job.run_snapshot(ctx, say=lines.append) == 1
+    text = "\n".join(lines)
+    assert "reason=" + diagnostics.REASON_INTERNAL in text
+    for canary in (SECRET, URL, NODES[0], "exception body"):
+        assert canary not in text
+
+
+def test_snapshot_job_init_failure_hides_the_body(capsys):
+    bait = f"{SECRET} {NODES[0]} {URL}"
+
+    def factory():
+        raise RuntimeError("init body: " + bait)
+
+    assert snapshot_job.main([], context_factory=factory) == 1
+    captured = capsys.readouterr()
+    text = captured.out + captured.err
+    assert "reason=" + diagnostics.REASON_INTERNAL in text
+    for canary in (SECRET, URL, NODES[0], "init body"):
+        assert canary not in text
+
+
+def test_snapshot_job_dry_run_reports_paths_without_collecting(tmp_path, capsys):
+    ctx = _setup(tmp_path)
+
+    assert snapshot_job.main(["--dry-run"], context_factory=lambda: ctx) == 0
+    out = capsys.readouterr().out
+    assert "snapshot path: " + ctx.layout.diagnostics_snapshot in out
+    assert "snapshot interval:" in out
+    assert not os.path.exists(ctx.layout.diagnostics_snapshot)

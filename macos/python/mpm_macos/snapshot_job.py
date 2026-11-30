@@ -41,6 +41,13 @@ def snapshot_interval_seconds(environ: dict[str, str] | None = None) -> int:
     return max(low, min(high, value))
 
 
+def _failure(say: Callable[[str], None]) -> int:
+    # A fixed reason code only: the exception body may carry a secret, a node
+    # name or a URL, and launchd logs are world-readable.
+    say("snapshot: reason=" + diagnostics.REASON_INTERNAL)
+    return EXIT_FAILED
+
+
 def run_snapshot(ctx, *, say: Callable[[str], None] = print) -> int:
     """One launchd tick: collect and atomically publish the snapshot."""
     try:
@@ -48,12 +55,10 @@ def run_snapshot(ctx, *, say: Callable[[str], None] = print) -> int:
         diagnostics.write_snapshot(
             ctx.layout, document, require_root_owner=bool(ctx.system_profile)
         )
-    except FailClosed as exc:
-        say("snapshot: " + HOST.text(str(exc))[:200])
-        return EXIT_FAILED
-    except Exception as exc:  # noqa: BLE001 - launchd records the non-zero exit
-        say("snapshot: failed " + HOST.text(type(exc).__name__))
-        return EXIT_FAILED
+    except FailClosed:
+        return _failure(say)
+    except Exception:  # noqa: BLE001 - launchd records the non-zero exit
+        return _failure(say)
     say(
         "snapshot: reason="
         + document["reason"]
@@ -78,7 +83,15 @@ def main(
         help="print the target path and interval; never collect or write",
     )
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
-    ctx = context_factory() if context_factory is not None else context_mod.build_context(args.root)
+    try:
+        ctx = (
+            context_factory()
+            if context_factory is not None
+            else context_mod.build_context(args.root)
+        )
+    except Exception:  # noqa: BLE001 - init failures must not echo their body
+        print("snapshot: reason=" + diagnostics.REASON_INTERNAL)
+        return EXIT_FAILED
     if args.dry_run:
         print("snapshot path: " + HOST.text(ctx.layout.diagnostics_snapshot))
         print(f"snapshot interval: {snapshot_interval_seconds(ctx.environ)}s")

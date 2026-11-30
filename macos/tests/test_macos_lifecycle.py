@@ -668,3 +668,53 @@ def test_uninstall_purge_removes_state(tmp_path):
     lifecycle.uninstall(ctx, purge=True, quiet=True)
     assert not os.path.exists(ctx.layout.support)
     assert not os.path.exists(ctx.layout.run_dir)
+
+
+def test_uninstall_removes_the_diagnostics_snapshot(tmp_path):
+    ctx, _harness, _network = _installed(tmp_path)
+    os.makedirs(ctx.layout.diagnostics_dir, exist_ok=True)
+    Path(ctx.layout.diagnostics_snapshot).write_text("{}", encoding="utf-8")
+
+    report = lifecycle.uninstall(ctx, quiet=True)
+
+    assert report.status == "OK", report.messages
+    assert not os.path.exists(ctx.layout.diagnostics_snapshot)
+    assert os.path.isdir(ctx.layout.support), "non-purge keeps the rest of the state"
+
+
+def test_uninstall_disables_a_job_even_when_bootout_fails(tmp_path):
+    if os.name == "nt":
+        pytest.skip("symlink/permission semantics are POSIX-only")
+    ctx, harness, _network = _installed(tmp_path)
+    original_bootout = harness._bootout
+
+    def failing_snapshot_bootout(argv):
+        if "snapshot" in argv[-1]:
+            return (1, "", "bootout refused")
+        return original_bootout(argv)
+
+    ctx.executor.set("launchctl bootout", failing_snapshot_bootout)
+    harness.snapshot_disabled = False
+
+    report = lifecycle.uninstall(ctx, quiet=True)
+
+    assert harness.snapshot_disabled is True, "disable must still run"
+    assert report.status == "DEGRADED"
+    assert any("uninstall incomplete" in warning for warning in report.warnings)
+
+
+def test_install_refuses_a_symlinked_managed_directory(tmp_path):
+    if os.name == "nt":
+        pytest.skip("symlink semantics are POSIX-only")
+    ctx = make_context(tmp_path)
+    prepare_install(ctx)
+    parent = Path(ctx.layout.support).parent
+    parent.mkdir(parents=True, exist_ok=True)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    os.symlink(victim, ctx.layout.support)
+
+    with pytest.raises(FailClosed, match="symlinked managed directory"):
+        lifecycle.install(ctx, quiet=True, skip_start=True)
+
+    assert list(victim.iterdir()) == [], "a refused install must not write through the link"

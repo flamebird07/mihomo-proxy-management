@@ -29,12 +29,15 @@ macos/python/mpm_macos/
   boot.py             开机入口（boot-switch LaunchDaemon）：等登录用户/默认路由 -> 复用 switch 的 root 流程
   feishu_sync.py      飞书测速同步入口（feishu-sync LaunchDaemon，StartInterval 驱动）
   node_pipeline.py    节点自动分配入口（node-pipeline LaunchDaemon：collect->测速门控->有效节点 provider->稳定切换）
+  snapshot_job.py     非 root 只读诊断入口（snapshot LaunchDaemon，原子写 diagnostics/status.json）
   lifecycle.py        install/configure/start/stop/restart/status/health/groups/uninstall
   runner.py           持有 core 锁、启动前冲突检测、可选 caffeinate -i、信号转发、退出码映射
   cli.py              命令入口（无业务逻辑）
 macos/templates/com.mihomo-proxy-management.core.plist.template
 macos/templates/com.mihomo-proxy-management.boot-switch.plist.template
 macos/templates/com.mihomo-proxy-management.feishu-sync.plist.template
+macos/templates/com.mihomo-proxy-management.node-pipeline.plist.template
+macos/templates/com.mihomo-proxy-management.snapshot.plist.template
 macos/bin/mihomo-proxy-management      薄入口（安装时注入包路径）
 macos/bin/mpm-switch                   切换入口（安装到 /usr/local/bin/mpm-switch）
 macos/scripts/*.sh                     薄包装（真实逻辑在 Python）
@@ -61,6 +64,8 @@ macos/tests/                           host-free 测试（test_macos_*.py + maco
 /Library/LaunchDaemons/com.mihomo-proxy-management.core.plist
 /Library/LaunchDaemons/com.mihomo-proxy-management.boot-switch.plist
 /Library/LaunchDaemons/com.mihomo-proxy-management.feishu-sync.plist
+/Library/LaunchDaemons/com.mihomo-proxy-management.node-pipeline.plist
+/Library/LaunchDaemons/com.mihomo-proxy-management.snapshot.plist
 /usr/local/bin/mihomo-proxy-management
 /usr/local/bin/mpm-switch
 /usr/local/libexec/mihomo-proxy-management/current/mihomo
@@ -77,9 +82,13 @@ macos/tests/                           host-free 测试（test_macos_*.py + maco
 /Library/Application Support/mihomo-proxy-management/state/deployment.json  (0600)
 /Library/Application Support/mihomo-proxy-management/state/network-proxy-backup.json (0600)
 /Library/Application Support/mihomo-proxy-management/state/feishu/          (0700，飞书同步状态)
+/Library/Application Support/mihomo-proxy-management/diagnostics/           (0755，root:wheel)
+/Library/Application Support/mihomo-proxy-management/diagnostics/status.json (0644，非 root 只读诊断)
 /Library/Application Support/mihomo-proxy-management/logs/{core.out.log,core.err.log}
 /Library/Application Support/mihomo-proxy-management/logs/{boot-switch.out.log,boot-switch.err.log}
 /Library/Application Support/mihomo-proxy-management/logs/{feishu-sync.out.log,feishu-sync.err.log}
+/Library/Application Support/mihomo-proxy-management/logs/{node-pipeline.out.log,node-pipeline.err.log}
+/Library/Application Support/mihomo-proxy-management/logs/{snapshot.out.log,snapshot.err.log}
 /Library/Application Support/mihomo-proxy-management/logs/feishu-bitable-sync.log
 /var/run/mihomo-proxy-management/{lifecycle.lock,core.lock}
 ```
@@ -878,7 +887,9 @@ tail /Library/Application\ Support/mihomo-proxy-management/logs/feishu-bitable-s
   `MPM_SNAPSHOT_MAX_AGE_SECONDS` 覆盖）；缺失/过期/被篡改时 fail closed 并提示以 root
   重跑。
 * **生命周期**：`install` bootstrap（无 RunAtLoad，首轮在下个 interval）、`uninstall`
-  bootout + `launchctl disable` 并删除 plist。plist 审计要求无 RunAtLoad/KeepAlive、
+  bootout + `launchctl disable` 并删除 plist 与 `diagnostics/status.json`。bootout 失败时
+  仍独立执行 `disable`，并在报告里以 `uninstall incomplete` 明确提示、状态降级为
+  `DEGRADED`。plist 审计要求无 RunAtLoad/KeepAlive、
   `StartInterval ≥ 30` 的整数、入口为 `mpm_macos.snapshot_job`、禁止 shell/秘密/URL。
 
 ### `groups`：分组匹配/存活诊断

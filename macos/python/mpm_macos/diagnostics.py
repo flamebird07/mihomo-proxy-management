@@ -93,6 +93,7 @@ REASON_PROVIDER_EMPTY = "provider_empty"
 REASON_SECRET_UNREADABLE = "secret_unreadable"
 REASON_CONTROLLER_UNREACHABLE = "controller_unreachable"
 REASON_REQUIRED_GROUP_DOWN = "required_group_down"
+REASON_LIVENESS_MISSING = "liveness_missing"
 REASON_INTERNAL = "internal"
 
 REASON_CODES = frozenset(
@@ -105,6 +106,7 @@ REASON_CODES = frozenset(
         REASON_SECRET_UNREADABLE,
         REASON_CONTROLLER_UNREACHABLE,
         REASON_REQUIRED_GROUP_DOWN,
+        REASON_LIVENESS_MISSING,
         REASON_INTERNAL,
     }
 )
@@ -117,13 +119,52 @@ REASON_MESSAGES = {
     REASON_SECRET_UNREADABLE: "controller secret not readable by the snapshot job",
     REASON_CONTROLLER_UNREACHABLE: "loopback controller unreachable",
     REASON_REQUIRED_GROUP_DOWN: "a required routing group has no live node",
+    REASON_LIVENESS_MISSING: "a required routing group has no liveness evidence",
     REASON_INTERNAL: "snapshot collector failed",
 }
 
 _ENDPOINT_STATES = frozenset({"ok", "empty", "unreachable"})
-_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]{1,16})?$")
+_VERSION_RE = re.compile(r"^(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})$")
 _MEMBER_RE = re.compile(r"^member-\d{1,4}$")
-_RULE_TYPE_RE = re.compile(r"^[A-Z0-9-]{1,24}$")
+#: Mihomo rule heads the summary may contain.  A free-form ``[A-Z0-9-]{1,24}``
+#: head let an attacker smuggle arbitrary text into ``rules.by_type``.
+RULE_TYPES = frozenset(
+    {
+        "AND",
+        "DOMAIN",
+        "DOMAIN-KEYWORD",
+        "DOMAIN-REGEX",
+        "DOMAIN-SUFFIX",
+        "DST-PORT",
+        "GEOSITE",
+        "GEOIP",
+        "IN-NAME",
+        "IN-PORT",
+        "IN-TYPE",
+        "IN-USER",
+        "IP-ASN",
+        "IP-CIDR",
+        "IP-CIDR6",
+        "IP-SUFFIX",
+        "MATCH",
+        "NETWORK",
+        "NOT",
+        "OR",
+        "PROCESS-NAME",
+        "PROCESS-PATH",
+        "PROCESS-NAME-REGEX",
+        "PROCESS-PATH-REGEX",
+        "RULE-SET",
+        "SCRIPT",
+        "SRC-GEOIP",
+        "SRC-IP-ASN",
+        "SRC-IP-CIDR",
+        "SRC-IP-SUFFIX",
+        "SRC-PORT",
+        "SUB-RULE",
+        "UID",
+    }
+)
 _MAX_COUNT = 1_000_000
 
 _TOP_KEYS = frozenset(
@@ -247,10 +288,18 @@ def collect_snapshot(ctx: Any, *, now: float | None = None) -> dict[str, Any]:
 
     from .lifecycle import REQUIRED_HEALTHY_GROUPS
 
-    if any(
-        row["name"] in REQUIRED_HEALTHY_GROUPS and row["alive"] is False for row in groups
-    ):
-        reasons.append(REASON_REQUIRED_GROUP_DOWN)
+    # A missing ``alive`` is *not* evidence of health.  Only an explicit
+    # ``alive: true`` from the controller lets a required group count as up;
+    # a missing row/flag degrades the snapshot instead of reporting OK.
+    rows = {row["name"]: row for row in groups}
+    for group_name in REQUIRED_HEALTHY_GROUPS:
+        row = rows.get(group_name)
+        if row is None or row["alive"] is None:
+            reasons.append(REASON_LIVENESS_MISSING)
+        elif row["alive"] is False:
+            reasons.append(REASON_REQUIRED_GROUP_DOWN)
+    if controller["reachable"] and not any(row["alive"] > 0 for row in provider_rows):
+        reasons.append(REASON_PROVIDER_EMPTY)
     health_reasons = sorted({reason for reason in reasons if reason in REASON_CODES})
     health_state = "DEGRADED" if health_reasons else "OK"
     stamp = int(now if now is not None else time.time())
@@ -361,7 +410,7 @@ def _rule_summary(text: str) -> dict[str, Any]:
         if not isinstance(rule, str) or not rule.strip():
             continue
         head = rule.split(",", 1)[0].strip().upper()
-        if not _RULE_TYPE_RE.fullmatch(head):
+        if head not in RULE_TYPES:
             continue
         total += 1
         by_type[head] = by_type.get(head, 0) + 1
@@ -568,9 +617,68 @@ def validate_document(document: Any) -> None:
     _int(rules["direct"], "rules.direct", minimum=0, maximum=rules["total"])
     by_type = _mapping(rules["by_type"], "rules.by_type")
     for rule_type, count in by_type.items():
-        if not _RULE_TYPE_RE.fullmatch(str(rule_type)):
+        if not isinstance(rule_type, str) or rule_type not in RULE_TYPES:
             raise FailClosed("diagnostics snapshot has an unknown rule type")
         _int(count, f"rules.by_type.{rule_type}", minimum=0, maximum=rules["total"])
+
+    _cross_fields(document)
+
+
+def _cross_fields(document: dict[str, Any]) -> None:
+    """Reject documents whose verdict contradicts their own evidence."""
+    health = document["health"]
+    state = health["state"]
+    reasons = list(health["reasons"])
+    if reasons != sorted(set(reasons)):
+        raise FailClosed("diagnostics snapshot health reasons are not sorted/unique")
+    if reasons:
+        if state == "OK":
+            raise FailClosed("diagnostics snapshot cannot be OK with reasons")
+        if document["reason"] != reasons[0]:
+            raise FailClosed("diagnostics snapshot reason does not match health reasons")
+    else:
+        if state != "OK":
+            raise FailClosed("diagnostics snapshot degraded without a reason")
+        if document["reason"] != REASON_OK:
+            raise FailClosed("diagnostics snapshot reason must be ok when healthy")
+
+    controller = document["controller"]
+    endpoints = document["endpoint_health"]
+    if controller["reachable"]:
+        if controller["version"] is None:
+            raise FailClosed("diagnostics snapshot has no controller version")
+        if endpoints["controller"] != "ok":
+            raise FailClosed("diagnostics snapshot controller endpoints contradict reachable")
+        if REASON_CONTROLLER_UNREACHABLE in reasons:
+            raise FailClosed("diagnostics snapshot claims reachable and unreachable")
+    else:
+        if controller["version"] is not None:
+            raise FailClosed("diagnostics snapshot has a version while unreachable")
+        if endpoints["controller"] != "unreachable":
+            raise FailClosed("diagnostics snapshot controller endpoints contradict unreachable")
+        if REASON_CONTROLLER_UNREACHABLE not in reasons:
+            raise FailClosed("diagnostics snapshot unreachable controller has no reason")
+
+    from .lifecycle import REQUIRED_HEALTHY_GROUPS
+
+    rows = {row["name"]: row for row in document["groups"]}
+    for group_name in REQUIRED_HEALTHY_GROUPS:
+        row = rows.get(group_name)
+        alive = row["alive"] if row is not None else None
+        if state == "OK" and alive is not True:
+            raise FailClosed(
+                f"diagnostics snapshot is OK without liveness evidence for {group_name}"
+            )
+        if alive is False and REASON_REQUIRED_GROUP_DOWN not in reasons:
+            raise FailClosed("diagnostics snapshot hides a down required group")
+        if alive is None and state != "OK" and REASON_LIVENESS_MISSING not in reasons:
+            raise FailClosed("diagnostics snapshot hides missing liveness evidence")
+
+    if state == "OK":
+        if not document["providers"]:
+            raise FailClosed("diagnostics snapshot is OK without provider evidence")
+        if not any(row["alive"] > 0 for row in document["providers"]):
+            raise FailClosed("diagnostics snapshot is OK with an all-dead provider")
 
 
 def _mapping(value: Any, where: str) -> dict[str, Any]:

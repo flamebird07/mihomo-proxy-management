@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import sys
 import time
 from dataclasses import dataclass, field
@@ -552,10 +553,54 @@ def _save_state(ctx: Context, state: DeploymentState) -> None:
 # ---- shared preparation ---------------------------------------------------
 
 
+def _check_managed_chain(root: str, path: str) -> None:
+    """Refuse a symlink or non-directory anywhere below the trusted root.
+
+    ``os.makedirs``/``chmod`` follow symlinks, so a planted link would redirect
+    the install into an attacker-controlled directory.  The check runs before
+    any directory is created, which is what keeps a refusal side-effect free.
+
+    macOS ships ``/var`` as a symlink (``/var`` -> ``/private/var``).  That is
+    part of the real root, not a planted redirect, so it is followed only when
+    the trusted root actually is ``/`` and the target stays under ``/private``;
+    every other link is refused.
+    """
+    base = os.path.abspath(root)
+    target = os.path.abspath(path)
+    if target != base and not target.startswith(base.rstrip(os.sep) + os.sep):
+        raise FailClosed(f"managed path escapes the trusted root: {path}")
+    relative = os.path.relpath(target, base)
+    current = base
+    for part in [] if relative == "." else relative.split(os.sep):
+        current = os.path.join(current, part)
+        if not os.path.lexists(current):
+            return
+        info = os.lstat(current)
+        if stat.S_ISLNK(info.st_mode):
+            resolved = os.path.realpath(current)
+            if (
+                os.sep == "/"
+                and base == "/"
+                and current == "/var"
+                and resolved.startswith("/private/")
+                and os.path.isdir(resolved)
+            ):
+                current = resolved
+                continue
+            raise FailClosed(f"refusing symlinked managed directory: {current}")
+        if not stat.S_ISDIR(info.st_mode):
+            raise FailClosed(f"managed directory path is not a directory: {current}")
+
+
 def _prepare_dirs(ctx: Context) -> list[str]:
+    dirs = managed_dirs(ctx.layout)
+    # Validate the whole chain first: a refusal must not leave half-created
+    # directories behind.
+    for path, _mode in dirs:
+        _check_managed_chain(ctx.layout.root, path)
     created: list[str] = []
-    for path, mode in managed_dirs(ctx.layout):
-        existed = os.path.isdir(path)
+    for path, mode in dirs:
+        existed = os.path.isdir(path) and not os.path.islink(path)
         ensure_dir(path, mode)
         if not existed:
             created.append(path)
@@ -2687,7 +2732,7 @@ def groups_from_snapshot(ctx: Context) -> Report:
     }
     for row in document["groups"]:
         report.add(_snapshot_group_line(row))
-    report.status = "OK"
+    report.status = document["health"]["state"]
     for message in _snapshot_warnings(document):
         report.warn(message)
     return report
@@ -2791,15 +2836,18 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
     # The boot entry must go too: an enabled boot-switch whose plist was deleted
     # would try to run a missing program at every boot.  Both steps are best
     # effort here (uninstall must keep removing files even if launchd refuses)
-    # but they are reported.
+    # but they are reported, and a failed shutdown makes the result incomplete.
+    shutdown_failures: list[str] = []
     boot = _boot_launchd(ctx)
     try:
         boot.bootout()
     except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
+        shutdown_failures.append("boot-switch bootout")
         report.warn("boot-switch bootout failed: " + _failure_reason(exc))
     try:
         boot.disable()
     except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
+        shutdown_failures.append("boot-switch disable")
         report.warn("boot-switch disable failed: " + _failure_reason(exc))
 
     # The Feishu sync job goes too: an enabled job whose plist was deleted
@@ -2808,33 +2856,30 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
     try:
         feishu.bootout()
     except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
+        shutdown_failures.append("feishu-sync bootout")
         report.warn("feishu-sync bootout failed: " + _failure_reason(exc))
     try:
         feishu.disable()
     except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
+        shutdown_failures.append("feishu-sync disable")
         report.warn("feishu-sync disable failed: " + _failure_reason(exc))
 
+    def shutdown(label: str, job: Launchd) -> None:
+        # bootout and disable are independent: a failed bootout must not skip
+        # the persistent-disable step (otherwise the job returns at login).
+        for action, call in (("bootout", job.bootout), ("disable", job.disable)):
+            try:
+                call()
+            except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
+                shutdown_failures.append(f"{label} {action}")
+                report.warn(f"{label} {action} failed: " + _failure_reason(exc))
+
     if os.path.isfile(layout.xigua_ippool_plist):
-        xigua = _xigua_ippool_launchd(ctx)
-        try:
-            xigua.bootout()
-            xigua.disable()
-        except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
-            report.warn("xigua-ippool shutdown failed: " + _failure_reason(exc))
-
-    pipeline = _node_pipeline_launchd(ctx)
-    try:
-        pipeline.bootout()
-        pipeline.disable()
-    except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
-        report.warn("node-pipeline shutdown failed: " + _failure_reason(exc))
-
-    snapshot = _snapshot_launchd(ctx)
-    try:
-        snapshot.bootout()
-        snapshot.disable()
-    except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
-        report.warn("snapshot shutdown failed: " + _failure_reason(exc))
+        shutdown("xigua-ippool", _xigua_ippool_launchd(ctx))
+    shutdown("node-pipeline", _node_pipeline_launchd(ctx))
+    shutdown("snapshot", _snapshot_launchd(ctx))
+    if shutdown_failures:
+        report.warn("uninstall incomplete: launchd shutdown failed for " + ", ".join(shutdown_failures))
 
     removed: list[str] = []
 
@@ -2850,6 +2895,9 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
     discard(layout.xigua_ippool_plist)
     discard(layout.node_pipeline_plist)
     discard(layout.snapshot_plist)
+    # A successful uninstall leaves no root-owned diagnostics snapshot behind
+    # (a non-root reader would otherwise trust a stale deployment forever).
+    discard(layout.diagnostics_snapshot)
     discard(layout.cli_entry)
     discard(layout.switch_entry)
     discard(layout.libexec)
@@ -2863,7 +2911,7 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
 
     report.data["removed"] = [os.path.relpath(path, layout.root) for path in removed]
     report.data["dry_run"] = ctx.dry_run
-    report.status = "OK"
+    report.status = "DEGRADED" if shutdown_failures else "OK"
     if not quiet:
         report.add("uninstalled")
     return report
