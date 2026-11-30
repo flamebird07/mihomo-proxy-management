@@ -123,7 +123,7 @@ class FakeController:
     def __init__(
         self,
         *,
-        version: str = "1.19.0",
+        version: str = "1.19.34",
         node_count: int = 3,
         alive: int = 3,
         reachable: bool = True,

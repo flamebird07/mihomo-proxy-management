@@ -378,13 +378,21 @@ def _strict_bool(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-def _probe_stamp(value: Any) -> int | None:
-    """Newest probe time in a mihomo history list (epoch seconds)."""
+def _probe_stamp(value: Any, *, now: int) -> int | None:
+    """Newest *successful, non-future* probe time in a history list (epoch s).
+
+    Only a history entry with a positive ``delay`` is a real measurement: a
+    ``delay: 0`` entry is a failed probe, and a timestamp in the future (clock
+    skew or a forged snapshot) is not current evidence.  Neither counts.
+    """
     if not isinstance(value, list):
         return None
     newest: int | None = None
     for entry in value:
         if not isinstance(entry, dict):
+            continue
+        delay = entry.get("delay")
+        if isinstance(delay, bool) or not isinstance(delay, int) or delay <= 0:
             continue
         raw = entry.get("time")
         if not isinstance(raw, str):
@@ -394,32 +402,33 @@ def _probe_stamp(value: Any) -> int | None:
         except ValueError:
             continue
         stamp = int(moment.timestamp())
+        if stamp > now:
+            continue
         newest = stamp if newest is None else max(newest, stamp)
     return newest
 
 
-def _row_probe_stamp(item: dict[str, Any]) -> int | None:
-    """Newest probe time published on a proxy/group entry (all test urls)."""
-    stamps = [_probe_stamp(item.get("history"))]
+def _row_probe_stamp(item: dict[str, Any], *, now: int) -> int | None:
+    """Newest successful, non-future probe published on an entry (all urls)."""
+    stamps = [_probe_stamp(item.get("history"), now=now)]
     extra = item.get("extra")
     if isinstance(extra, dict):
         for option in extra.values():
             if isinstance(option, dict):
-                stamps.append(_probe_stamp(option.get("history")))
+                stamps.append(_probe_stamp(option.get("history"), now=now))
     found = [stamp for stamp in stamps if stamp is not None]
     return max(found) if found else None
 
 
-def _group_evidence(
-    item: dict[str, Any], member_names: list[str], proxies: dict[str, Any]
-) -> int | None:
-    stamps = [_row_probe_stamp(item)]
-    for member in member_names:
-        member_item = proxies.get(member)
-        if isinstance(member_item, dict):
-            stamps.append(_row_probe_stamp(member_item))
-    found = [stamp for stamp in stamps if stamp is not None]
-    return max(found) if found else None
+def _group_evidence(item: dict[str, Any], *, now: int) -> int | None:
+    """The group's *own* newest successful, non-future probe.
+
+    A group can only be evidenced by the probe of the member/endpoint it is
+    actually using.  Merging in other members' history let a just-failed active
+    member look alive whenever any *other* member had probed recently - the
+    exact false-OK the verdict must never produce.
+    """
+    return _row_probe_stamp(item, now=now)
 
 
 def _filtered_members(names: list[str], pattern: str) -> list[str]:
@@ -459,9 +468,11 @@ def _group_rows(
             selected = item.get("now")
             if isinstance(selected, str) and selected in members:
                 row["now"] = f"member-{members.index(selected) + 1}"
-            stamp = _group_evidence(item, members, proxies)
-            if stamp is not None:
-                row["probed_age"] = max(0, now - stamp)
+            stamp = _group_evidence(item, now=now)
+            if stamp is not None and stamp <= now:
+                # A future stamp is not current evidence; ``_probe_stamp``
+                # already drops it, and the age is never clamped to 0.
+                row["probed_age"] = now - stamp
             # ``alive`` must be a real JSON boolean *and* be backed by a recent
             # probe.  A string "false", a bare 1, or an alive flag with no
             # history is not evidence and is published as unknown, which
@@ -519,8 +530,22 @@ def write_snapshot(layout: Layout, document: dict[str, Any], *, require_root_own
     size = len(payload.encode("utf-8"))
     if size > SNAPSHOT_MAX_BYTES:
         raise FailClosed(f"diagnostics snapshot would exceed {SNAPSHOT_MAX_BYTES} bytes")
-    write_atomic_beneath(anchor, layout.diagnostics_snapshot, payload, mode=SNAPSHOT_MODE)
-    _check_snapshot_stat(os.stat(layout.diagnostics_snapshot, follow_symlinks=False), expected_uid=None)
+    # Ownership and mode are validated on the *same descriptor* that is about
+    # to be installed (fstat of the temp file, after fchmod, before the atomic
+    # replace).  A separate stat after the replace would leave a window in
+    # which a swapped-in file could pass unnoticed.
+    expected_uid = SNAPSHOT_UID if require_root_owner else None
+
+    def _validate(info: os.stat_result) -> None:
+        _check_snapshot_stat(info, expected_uid=expected_uid)
+
+    write_atomic_beneath(
+        anchor,
+        layout.diagnostics_snapshot,
+        payload,
+        mode=SNAPSHOT_MODE,
+        validate=_validate,
+    )
     return payload
 
 

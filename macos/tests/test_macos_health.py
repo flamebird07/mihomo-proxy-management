@@ -15,6 +15,8 @@ from mpm_common.controller_health import (
     HEALTH_FAILED,
     HEALTH_INACTIVE,
     HEALTH_OK,
+    _node_alive_flags,
+    _provider_nodes,
     evaluate,
     provider_summary,
     readiness,
@@ -112,6 +114,44 @@ def test_evaluate_ok():
     assert report.data["alive_count"] == 2
 
 
+def test_string_alive_is_not_liveness_evidence():
+    """``bool("false")`` is ``True``; only a real JSON boolean counts (P1-4)."""
+    client = _client(
+        proxies={
+            "node-str": {"alive": "false"},
+            "node-true": {"alive": True},
+            "node-int": {"alive": 1},
+        }
+    )
+    assert _node_alive_flags(client) == {"node-true": True}
+
+    assert _provider_nodes(
+        {
+            "all": [
+                {"name": "a", "alive": "false"},
+                {"name": "b", "alive": True},
+                {"name": "c"},
+            ]
+        }
+    ) == [("a", None), ("b", True), ("c", None)]
+
+
+def test_evaluate_does_not_count_string_false_as_alive():
+    providers = {
+        "subscription": {
+            "all": [
+                {"name": "node-a", "alive": "false"},
+                {"name": "node-b", "alive": "false"},
+            ]
+        }
+    }
+    proxies = {"node-a": {"alive": "false"}, "node-b": {"alive": "false"}}
+    report = evaluate(_client(providers=providers, proxies=proxies))
+    # "false" strings are *unknown*, never alive; the pool is not countably live.
+    assert report.data["alive_count"] is None
+    assert report.state == HEALTH_FAILED
+
+
 def test_evaluate_without_live_nodes_is_failed():
     report = evaluate(
         _client(
@@ -171,4 +211,7 @@ def test_messages_never_contain_the_secret():
     report = evaluate(client, healthcheck=False)
     payload = json.dumps(report.to_dict())
     assert SECRET not in payload
-    assert "REDACTED" in payload
+    # The exception body is dropped entirely (mapped to the shared internal
+    # code), so neither the secret nor the raw transport text survives.
+    assert "auth failed" not in payload
+    assert "reason=internal" in payload

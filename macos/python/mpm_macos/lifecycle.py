@@ -2023,8 +2023,16 @@ def _health_failure(verdict: HealthReport, *, mode: str) -> str:
 
 
 def _failure_reason(exc: BaseException) -> str:
-    detail = exc.message if isinstance(exc, MpmError) else (str(exc) or type(exc).__name__)
-    return HOST.text(detail)[:200]
+    """A safe one-line reason for a caught exception.
+
+    A typed :class:`MpmError` carries an internally-built, user-facing message;
+    any *other* exception is an internal failure whose body (paths, URLs,
+    tokens) must never reach a stream, so it is reported by the fixed
+    ``reason=internal`` code that the text/JSON egress shares.
+    """
+    if not isinstance(exc, MpmError):
+        return "reason=internal"
+    return HOST.text(exc.message)[:200]
 
 
 def _apply_tun_dns(ctx: Context, report: Report) -> None:
@@ -2236,6 +2244,26 @@ def start(
             if not launchd.is_disabled():
                 raise NotReady(
                     "the persistent disable override did not take effect after start"
+                )
+            # P0-1: the reuse path spawns nothing, but the kernel that is
+            # *actually running* must still meet the capability floor.  A core
+            # booted from an older/downgraded binary routes with exactly the
+            # semantics this project fails closed against, and returning a bare
+            # UNCHANGED would hide it.  The running version is the one the
+            # controller reports, not the on-disk file already gated above.
+            running_version = _readiness(ctx, ctx.secrets())
+            parsed = config_mod.parse_controller_version(running_version)
+            if parsed is None:
+                raise NotReady(
+                    "the running kernel reported an unrecognised version; refusing to "
+                    "certify a started core"
+                )
+            if parsed < config_mod.MIN_SUPPORTED_MIHOMO:
+                required = ".".join(str(part) for part in config_mod.MIN_SUPPORTED_MIHOMO)
+                found = ".".join(str(part) for part in parsed)
+                raise NotReady(
+                    f"the running mihomo {found} is below the required {required} "
+                    "(it lacks the fail-closed REJECT capability)"
                 )
         except (MpmError, ControllerError, NetworkProxyError, OSError) as exc:
             return _failed_start(ctx, report, _failure_reason(exc), target_mode=target_mode)
@@ -2516,8 +2544,10 @@ def status(ctx: Context) -> Report:
     try:
         secrets = ctx.secrets()
         client = ctx.controller(secrets.controller_secret)
-    except FailClosed as exc:
-        report.warn(f"controller secret not readable: {HOST.text(str(exc))[:120]}")
+    except FailClosed:
+        # Fixed reason code only: the exception body can carry a path or a
+        # provider token, so it never reaches the text/JSON egress.
+        report.warn("controller secret not readable (reason=credentials_unreadable)")
 
     health = evaluate_with_deadline(
         client,
@@ -2549,8 +2579,8 @@ def health(ctx: Context) -> Report:
     try:
         secrets = ctx.secrets()
         client = ctx.controller(secrets.controller_secret)
-    except FailClosed as exc:
-        report.warn(f"controller secret not readable: {HOST.text(str(exc))[:120]}")
+    except FailClosed:
+        report.warn("controller secret not readable (reason=credentials_unreadable)")
     verdict = evaluate_with_deadline(
         client,
         provider=_health_provider(ctx),
@@ -2878,36 +2908,6 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
         shutdown_failures.append("core disable")
         report.warn("core disable failed: " + _failure_reason(exc))
 
-    # The boot entry must go too: an enabled boot-switch whose plist was deleted
-    # would try to run a missing program at every boot.  Both steps are best
-    # effort here (uninstall must keep removing files even if launchd refuses)
-    # but they are reported, and a failed shutdown makes the result incomplete.
-    boot = _boot_launchd(ctx)
-    try:
-        boot.bootout()
-    except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
-        shutdown_failures.append("boot-switch bootout")
-        report.warn("boot-switch bootout failed: " + _failure_reason(exc))
-    try:
-        boot.disable()
-    except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
-        shutdown_failures.append("boot-switch disable")
-        report.warn("boot-switch disable failed: " + _failure_reason(exc))
-
-    # The Feishu sync job goes too: an enabled job whose plist was deleted
-    # would be an orphan launchd definition.  Best effort like the boot entry.
-    feishu = _feishu_sync_launchd(ctx)
-    try:
-        feishu.bootout()
-    except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
-        shutdown_failures.append("feishu-sync bootout")
-        report.warn("feishu-sync bootout failed: " + _failure_reason(exc))
-    try:
-        feishu.disable()
-    except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
-        shutdown_failures.append("feishu-sync disable")
-        report.warn("feishu-sync disable failed: " + _failure_reason(exc))
-
     def shutdown(label: str, job: Launchd) -> None:
         # bootout and disable are independent: a failed bootout must not skip
         # the persistent-disable step (otherwise the job returns at login).
@@ -2917,7 +2917,23 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
             except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
                 shutdown_failures.append(f"{label} {action}")
                 report.warn(f"{label} {action} failed: " + _failure_reason(exc))
+        # The disable override is read back exactly like the core job: a
+        # disable that silently did not stick would let the job return at the
+        # next login, so an unconfirmed override is a shutdown failure.
+        try:
+            if not job.is_disabled():
+                shutdown_failures.append(f"{label} disable (unconfirmed)")
+                report.warn(f"{label} disable override was not confirmed")
+        except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
+            shutdown_failures.append(f"{label} disable readback")
+            report.warn(f"{label} disable readback failed: " + _failure_reason(exc))
 
+    # The boot entry must go too: an enabled boot-switch whose plist was deleted
+    # would try to run a missing program at every boot.
+    shutdown("boot-switch", _boot_launchd(ctx))
+    # The Feishu sync job goes too: an enabled job whose plist was deleted
+    # would be an orphan launchd definition.
+    shutdown("feishu-sync", _feishu_sync_launchd(ctx))
     if os.path.isfile(layout.xigua_ippool_plist):
         shutdown("xigua-ippool", _xigua_ippool_launchd(ctx))
     shutdown("node-pipeline", _node_pipeline_launchd(ctx))
@@ -2933,11 +2949,13 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
         if remove_if_present(path):
             removed.append(path)
 
-    # A shutdown that could not be confirmed keeps the plists (the retry
-    # assets): deleting them would strand an enabled job whose program is gone,
-    # and a future uninstall could no longer stop it.  The diagnostics snapshot
-    # is published by its own job, so it is only removed when the whole
-    # teardown was clean - otherwise the job would instantly recreate it.
+    # A shutdown that could not be confirmed keeps the *complete* retry assets:
+    # every job plist plus the programs they launch.  Deleting any of them would
+    # strand an enabled job whose program is gone, and a future uninstall could
+    # then neither stop nor re-point it.  The diagnostics snapshot is the one
+    # exception: keep neither the published file (block non-root reads of a
+    # stale/dead deployment) nor its plist (block launchd from re-publishing
+    # it), because it is pure telemetry and never needed to retry the teardown.
     if not shutdown_failures:
         discard(layout.plist)
         discard(layout.boot_plist)
@@ -2948,15 +2966,21 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
         # A successful uninstall leaves no root-owned diagnostics snapshot
         # behind (a non-root reader would otherwise trust a stale deployment).
         discard(layout.diagnostics_snapshot)
+        # Only a clean teardown removes the programs: a degraded teardown keeps
+        # its plists as retry assets, and those plists still need their entry
+        # point to be actionable.
+        discard(layout.cli_entry)
+        discard(layout.switch_entry)
+        discard(layout.libexec)
+        discard(layout.share)
     else:
+        discard(layout.snapshot_plist)
+        discard(layout.diagnostics_snapshot)
         report.warn(
-            "plists and diagnostics snapshot kept so this uninstall can be retried "
-            "after the leftover core/launchd state is resolved"
+            "degraded uninstall kept the job plists and program files so it can be "
+            "retried; the diagnostics snapshot and its plist were removed to block "
+            "reads and re-publishing"
         )
-    discard(layout.cli_entry)
-    discard(layout.switch_entry)
-    discard(layout.libexec)
-    discard(layout.share)
     if purge:
         discard(layout.support)
         discard(layout.run_dir)

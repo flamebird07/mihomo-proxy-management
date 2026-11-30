@@ -7,12 +7,14 @@ defaults to root-owned files and is never weakened by these tests).
 
 from __future__ import annotations
 
+import datetime
 import io
 import json
 import os
 import plistlib
 import shutil
 import stat
+import time
 from copy import deepcopy
 from pathlib import Path
 
@@ -72,7 +74,10 @@ def _setup(tmp_path, *, controller=None):
         mode="tun",
     )
     Path(ctx.layout.config).write_text(text, encoding="utf-8")
-    ctx.controller_factory = lambda _secret: controller or _NowController()
+    # A probe 30 s before ``now`` is recent, successful, non-future evidence
+    # (the diagnostic snapshot rejects a future stamp; the old clamp-to-0 hid
+    # this inconsistency in the fixtures).
+    ctx.controller_factory = lambda _secret: controller or _NowController(probe_time=STAMP - 30)
     return ctx
 
 
@@ -116,6 +121,47 @@ def test_snapshot_round_trip_whitelists_fields_and_hides_names(tmp_path):
     for canary in (SECRET, URL, *NODES):
         assert canary not in payload
     assert "https://" not in payload
+
+
+def test_write_atomic_beneath_validates_the_written_descriptor(tmp_path):
+    """P1-6: ownership/mode are checked on the fd that is installed."""
+    from mpm_common import atomicio
+
+    anchor = str(tmp_path)
+    target = tmp_path / "snap.json"
+    seen: dict[str, object] = {}
+
+    def validate(info):
+        seen["mode"] = stat.S_IMODE(info.st_mode)
+        seen["uid"] = info.st_uid
+        seen["regular"] = stat.S_ISREG(info.st_mode)
+
+    atomicio.write_atomic_beneath(
+        anchor, str(target), "{}\n", mode=0o644, validate=validate
+    )
+
+    assert seen == {"mode": 0o644, "uid": os.getuid(), "regular": True}
+    assert target.read_text() == "{}\n"
+
+
+def test_write_atomic_beneath_aborts_before_replace_when_validation_fails(tmp_path):
+    from mpm_common import atomicio
+
+    anchor = str(tmp_path)
+    target = tmp_path / "snap.json"
+    target.write_text("original\n")
+
+    def reject(_info):
+        raise FailClosed("refused")
+
+    with pytest.raises(FailClosed):
+        atomicio.write_atomic_beneath(
+            anchor, str(target), "new\n", mode=0o644, validate=reject
+        )
+
+    # The atomic replace never ran and no temp file survived.
+    assert target.read_text() == "original\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["snap.json"]
 
 
 def test_snapshot_rejects_a_stale_document(tmp_path):
@@ -298,6 +344,58 @@ def test_string_alive_is_not_liveness_evidence(tmp_path):
     assert rows["AUTO-FOREIGN"]["alive"] is None
     assert rows["GPT"]["alive"] is None
     assert document["health"]["state"] != "OK"
+
+
+def _iso(ts: int) -> str:
+    return (
+        datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def test_future_probe_is_not_liveness_evidence(tmp_path):
+    """A probe after ``now`` is skew/forgery, not 0-second evidence (P1-4)."""
+    ctx = _setup(tmp_path, controller=_NowController(probe_time=STAMP + 600))
+    document = _collect(ctx)  # now == STAMP
+    row = _group(document, "AUTO-FOREIGN")
+    assert row["probed_age"] is None
+    assert row["alive"] is None
+    assert document["health"]["state"] == "DEGRADED"
+    assert diagnostics.REASON_LIVENESS_MISSING in document["health"]["reasons"]
+
+
+def test_failed_probe_is_not_liveness_evidence(tmp_path):
+    """A ``delay: 0`` history entry is a failed probe, not a measurement."""
+
+    class _Failed(_NowController):
+        def _history(self):
+            return [{"time": _iso(STAMP - 30), "delay": 0}]
+
+    ctx = _setup(tmp_path, controller=_Failed(probe_time=STAMP - 30))
+    document = _collect(ctx)
+    row = _group(document, "AUTO-FOREIGN")
+    assert row["probed_age"] is None
+    assert row["alive"] is None
+
+
+def test_other_member_probe_is_not_group_evidence(tmp_path):
+    """A member's recent success must not stand in for the group's own failed
+    active probe (same-member, same-endpoint evidence only)."""
+
+    class _Mixed(_NowController):
+        def proxies(self, **_kwargs):
+            payload = super().proxies()
+            payload["proxies"]["AUTO-FOREIGN"]["history"] = [
+                {"time": _iso(STAMP - 30), "delay": 0}
+            ]
+            return payload
+
+    ctx = _setup(tmp_path, controller=_Mixed(probe_time=STAMP - 30))
+    document = _collect(ctx)
+    row = _group(document, "AUTO-FOREIGN")
+    assert row["probed_age"] is None, "member probes are not the group's evidence"
+    assert row["alive"] is None
     assert diagnostics.REASON_LIVENESS_MISSING in document["health"]["reasons"]
 
 
@@ -344,6 +442,10 @@ def test_collect_degrades_to_reason_codes_when_the_controller_is_down(tmp_path):
 
 def test_snapshot_job_writes_the_fixed_path(tmp_path):
     ctx = _setup(tmp_path)
+    # ``run_snapshot`` collects with the real clock; give it a recent probe so
+    # the snapshot is OK rather than a missing/future-evidence degradation.
+    recent = time.time() - 30
+    ctx.controller_factory = lambda _secret: _NowController(probe_time=recent)
 
     assert snapshot_job.run_snapshot(ctx, say=lambda _line: None) == 0
     assert os.path.isfile(ctx.layout.diagnostics_snapshot)
@@ -427,7 +529,7 @@ def test_install_registers_and_uninstall_removes_the_snapshot_job(tmp_path):
     from macos_test_support import LaunchdHarness
 
     ctx = _setup(tmp_path)
-    prepare_install(ctx, controller=_NowController())
+    prepare_install(ctx, controller=_NowController(probe_time=STAMP - 30))
     harness = LaunchdHarness.attached(ctx.executor)
     harness.layout = ctx.layout
 

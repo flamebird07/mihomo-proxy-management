@@ -7,6 +7,7 @@ acquire/refuse path on Windows and Linux too, without ``fcntl``.
 from __future__ import annotations
 
 import io
+import json
 
 import pytest
 
@@ -150,3 +151,70 @@ def test_exception_text_never_reaches_stderr(tmp_path, monkeypatch):
 def _sequence(*observations):
     iterator = iter(observations)
     return lambda: next(iterator)
+
+
+# ---- P1-5: whitelist projection at the shared text/JSON egress ------------
+
+_PROJECTION_KEYS = {"schema_version", "command", "status", "messages", "warnings", "data"}
+
+
+def test_projected_strings_drops_non_string_entries():
+    # The egress guard must never emit a non-string (reprs can leak internals).
+    assert cli._projected_strings(["a", 123, None, {"x": 1}, "b"]) == ["a", "b"]
+
+
+def test_project_report_is_a_fixed_whitelist():
+    report = lifecycle.Report(command="health", status="OK")
+    report.add("provider ok")
+    report.warn("TUN unavailable")
+    report.data = {"alive_count": 2}
+
+    projection = cli.project_report(report)
+
+    assert set(projection) == _PROJECTION_KEYS
+    assert projection["command"] == "health"
+    assert projection["messages"] == ["provider ok"]
+    assert projection["warnings"] == ["TUN unavailable"]
+    assert projection["status"] == "OK"
+    assert projection["data"] == {"alive_count": 2}
+
+
+def test_project_report_forces_an_unknown_status_to_failed():
+    report = lifecycle.Report(command="health", status="BOGUS")
+    assert cli.project_report(report)["status"] == "FAILED"
+
+
+def test_project_report_drops_non_dict_data():
+    report = lifecycle.Report(command="health")
+    report.data = ["not", "a", "dict"]
+    assert cli.project_report(report)["data"] == {}
+
+
+def test_text_and_json_egress_share_one_projection(tmp_path):
+    """Both egress modes carry the *same* projected messages/warnings/status."""
+    ctx = _context(tmp_path, FakeFlock())
+    ctx.quiet = False
+
+    def sample() -> lifecycle.Report:
+        report = lifecycle.Report(command="health", status="DEGRADED")
+        report.add("provider ok")
+        report.warn("TUN unavailable: utun missing")
+        report.data = {"alive_count": 2}
+        return report
+
+    ctx.out, ctx.err = io.StringIO(), io.StringIO()
+    cli.emit(ctx, sample(), as_json=True)
+    payload = json.loads(ctx.out.getvalue())
+
+    ctx.out, ctx.err = io.StringIO(), io.StringIO()
+    cli.emit(ctx, sample(), as_json=False)
+    text_out, text_err = ctx.out.getvalue(), ctx.err.getvalue()
+
+    assert set(payload) == _PROJECTION_KEYS
+    assert payload["status"] == "DEGRADED"
+    assert payload["messages"] == ["provider ok"]
+    assert payload["warnings"] == ["TUN unavailable: utun missing"]
+    # The text path exposes exactly what the JSON path did.
+    assert "provider ok" in text_out
+    assert "TUN unavailable: utun missing" in text_err
+    assert "STATUS: DEGRADED" in text_out

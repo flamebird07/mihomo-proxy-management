@@ -133,6 +133,7 @@ def run(
     terminate_timeout: float = TERMINATE_TIMEOUT,
     conflict_checker: Callable[[], "conflict_mod.ConflictReport"] | None = None,
     skip_conflict_check: bool = False,
+    kernel_checker: Callable[[str], object] | None = None,
 ) -> int:
     """Acquire the core lock, run mihomo, and translate its outcome."""
     # Boot path defence: launchd can start this job with Nextin already
@@ -161,6 +162,28 @@ def run(
             return EXIT_CONFIG
         if config and not os.path.isfile(config):
             sys.stderr.write(f"[runner] config not found: {config}\n")
+            return EXIT_CONFIG
+
+        # P0-1: gate the *exact* binary we are about to spawn, after the file
+        # checks but before the spawn.  This is the same
+        # ``require_kernel_capability`` check ``config.validate``/``lifecycle``
+        # already run at install time, so a binary swapped in after install (or
+        # a downgraded running kernel) cannot be launched just because launchd
+        # restarted the job.
+        check = kernel_checker
+        if check is None:
+            from .config import require_kernel_capability
+
+            check = lambda path: require_kernel_capability(path, Executor())  # noqa: E731
+        try:
+            check(binary)
+        except FailClosed as exc:
+            sys.stderr.write(HOST.text(f"[runner] kernel gate refused: {exc.message}") + "\n")
+            return EXIT_CONFIG
+        except Exception as exc:  # noqa: BLE001 - any gate error fails closed
+            sys.stderr.write(
+                HOST.text(f"[runner] kernel gate refused: {type(exc).__name__}") + "\n"
+            )
             return EXIT_CONFIG
 
         command = list(argv) if argv is not None else build_argv(

@@ -281,18 +281,58 @@ def _dispatch(ctx: lifecycle.Context, args: argparse.Namespace) -> lifecycle.Rep
     raise FailClosed(f"unknown command: {sanitize(str(command))}")
 
 
+#: Only these report statuses may leave the process; anything else is a
+#: programming error and is reported as ``FAILED``.
+REPORT_STATUSES = frozenset(
+    {"OK", "DEGRADED", "CHANGED", "UNCHANGED", "FAILED", "INACTIVE"}
+)
+
+
+def _projected_strings(items) -> list[str]:
+    out: list[str] = []
+    for item in items or []:
+        if isinstance(item, str):
+            out.append(sanitize(item))
+    return out
+
+
+def project_report(report: lifecycle.Report) -> dict:
+    """Whitelist projection shared by the text *and* JSON egress.
+
+    The two output modes converge here so neither can reveal more than the
+    other: only the known report fields are emitted, every string is
+    re-sanitised, the status is constrained to :data:`REPORT_STATUSES` (an
+    unknown status is a hard ``FAILED``), and ``data`` is the JSON-safe,
+    already-sanitised mapping built by ``Report.to_dict``.  Internal
+    exceptions were mapped to ``reason=internal`` at their source, so no
+    exception body survives into either stream.
+    """
+    raw = report.to_dict()
+    status = report.status if report.status in REPORT_STATUSES else "FAILED"
+    data = raw.get("data")
+    return {
+        "schema_version": raw.get("schema_version"),
+        "command": sanitize(str(raw.get("command") or "")),
+        "status": status,
+        "messages": _projected_strings(raw.get("messages")),
+        "warnings": _projected_strings(raw.get("warnings")),
+        "data": data if isinstance(data, dict) else {},
+    }
+
+
 def emit(ctx: lifecycle.Context, report: lifecycle.Report, *, as_json: bool) -> int:
+    projection = project_report(report)
     if as_json:
-        ctx.out.write(json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n")
+        ctx.out.write(json.dumps(projection, indent=2, sort_keys=True) + "\n")
     else:
         if not ctx.quiet:
-            for message in report.messages:
+            for message in projection["messages"]:
                 ctx.say(message)
-        for warning in report.warnings:
+        for warning in projection["warnings"]:
             ctx.err.write(sanitize("[WARN] " + warning) + "\n")
-        if report.status in ("DEGRADED", "FAILED", "INACTIVE"):
-            ctx.say(f"STATUS: {report.status}")
-    if report.status == "FAILED":
+        if projection["status"] in ("DEGRADED", "FAILED", "INACTIVE"):
+            ctx.say(f"STATUS: {projection['status']}")
+    if projection["status"] == "FAILED":
         return int(report.exit_code or ExitCode.FAILURE)
     return int(report.exit_code or 0)
 

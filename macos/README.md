@@ -888,8 +888,12 @@ tail /Library/Application\ Support/mihomo-proxy-management/logs/feishu-bitable-s
   重跑。
 * **生命周期**：`install` bootstrap（无 RunAtLoad，首轮在下个 interval）、`uninstall`
   bootout + `launchctl disable` 并删除 plist 与 `diagnostics/status.json`。bootout 失败时
-  仍独立执行 `disable`，并在报告里以 `uninstall incomplete` 明确提示、状态降级为
-  `DEGRADED`。plist 审计要求无 RunAtLoad/KeepAlive、
+  仍独立执行 `disable`，且**回读** `launchctl print-disabled` 确认停用真正生效；任一
+  子任务 bootout 失败或 disable 未被回读确认时，在报告里以 `uninstall incomplete`
+  明确提示、状态降级为 `DEGRADED`。降级路径必须**保留完整重试资产**（所有 job plist
+  及它们启动的程序 `libexec/share/cli_entry` 等，便于后续 `uninstall` 收尾），但
+  **删除 `diagnostics/status.json` 及其 plist**，既阻断普通用户读取过期/已失效部署的快照，
+  又阻断 snapshot job 重新发布它。plist 审计要求无 RunAtLoad/KeepAlive、
   `StartInterval ≥ 30` 的整数、入口为 `mpm_macos.snapshot_job`、禁止 shell/秘密/URL。
 
 ### `groups`：分组匹配/存活诊断

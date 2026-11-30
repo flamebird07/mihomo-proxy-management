@@ -66,6 +66,9 @@ def _run(tmp_path, returncode, *, flock=None, **kwargs):
     state = tmp_path / "state"
     state.mkdir(exist_ok=True)
     kwargs.setdefault("conflict_checker", _no_conflict)
+    # The binary is a placeholder script, not a real mihomo; the kernel gate is
+    # exercised separately in ``test_kernel_gate_*``.
+    kwargs.setdefault("kernel_checker", lambda _path: None)
     return runner.run(
         binary=str(_binary(tmp_path)),
         state_dir=str(state),
@@ -116,6 +119,7 @@ def test_runner_signal_exit_code_mapping(tmp_path):
         install_signal_handlers=True,
         flock=FakeFlock(),
         conflict_checker=_no_conflict,
+        kernel_checker=lambda _path: None,
     )
     assert code == 0, "an explicit SIGTERM is a clean stop, not a crash"
 
@@ -192,6 +196,53 @@ def test_skip_conflict_check_still_spawns(tmp_path):
         install_signal_handlers=False,
         flock=FakeFlock(),
         skip_conflict_check=True,
+        kernel_checker=lambda _path: None,
     )
     assert code == 0
+    assert len(spawned) == 1
+
+
+def test_kernel_gate_refuses_before_spawn(tmp_path):
+    """A binary failing the kernel gate is never spawned (P0-1)."""
+    from mpm_common.errors import FailClosed
+
+    spawned: list = []
+
+    def refuse(path):
+        assert path == str(tmp_path / "mihomo"), "the gate must see the spawned binary"
+        raise FailClosed("mihomo 1.19.0 lacks the required REJECT capability")
+
+    code = runner.run(
+        binary=str(_binary(tmp_path)),
+        state_dir=str(tmp_path / "state"),
+        core_lock=str(tmp_path / "run" / "core.lock"),
+        popen=lambda *args, **kw: spawned.append(args) or FakePopen(0),
+        install_signal_handlers=False,
+        flock=FakeFlock(),
+        skip_conflict_check=True,
+        kernel_checker=refuse,
+    )
+    assert code == runner.EXIT_CONFIG
+    assert spawned == [], "a gated binary must not be spawned"
+
+
+def test_kernel_gate_passes_runs_the_binary(tmp_path):
+    seen: list = []
+
+    def ok(path):
+        seen.append(path)
+
+    spawned: list = []
+    code = runner.run(
+        binary=str(_binary(tmp_path)),
+        state_dir=str(tmp_path / "state"),
+        core_lock=str(tmp_path / "run" / "core.lock"),
+        popen=lambda *args, **kw: spawned.append(args) or FakePopen(0),
+        install_signal_handlers=False,
+        flock=FakeFlock(),
+        skip_conflict_check=True,
+        kernel_checker=ok,
+    )
+    assert code == 0
+    assert seen == [str(tmp_path / "mihomo")]
     assert len(spawned) == 1

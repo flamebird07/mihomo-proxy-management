@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 
 import pytest
@@ -380,7 +381,11 @@ def test_cursor_groups_are_per_node_endpoint_orchestrated():
     for name, (url, status, interval) in config.CURSOR_PROBES.items():
         group = groups[name]
         provider_name, _file = config.CURSOR_PROVIDERS[name]
-        assert group["type"] == "fallback"
+        # url-test, not fallback: an unprobed node has ``alive=true`` and a
+        # latency sentinel of 0xffff, so a fallback would dial it before the
+        # first probe; a url-test only ever picks a measured-faster node and
+        # otherwise keeps REJECT (the leading member).
+        assert group["type"] == "url-test"
         assert group["proxies"] == ["REJECT"], "all-dead pool must fall back to REJECT"
         # Each endpoint owns a dedicated provider: the probe cadence, timeout
         # and API5 URL can never be borrowed from another endpoint's ticker.
@@ -725,9 +730,42 @@ def test_audit_rejects_kernel_semantics_bypasses():
         config.audit(broken, mode="tun")
 
     document = yaml.safe_load(_render("tun"))
-    document["rules"].insert(3, "GEOIP,cn,DIRECT,no-resolve")
+    # Insert before MATCH so the duplicate GEOIP verdict (not rule ordering) is
+    # what the audit rejects.
+    document["rules"].insert(len(document["rules"]) - 1, "GEOIP,cn,DIRECT,no-resolve")
     broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
     with pytest.raises(config.RenderError, match="exactly one GEOIP"):
+        config.audit(broken, mode="tun")
+
+
+def test_audit_rejects_cursor_rule_gaps():
+    """Out-of-sample Cursor DIRECT, a domestic reject and a whole-internet
+    reject must all be refused, and Cursor rules may not fall behind DIRECT."""
+    document = yaml.safe_load(_render("tun"))
+    cursor_index = document["rules"].index("DOMAIN-SUFFIX,cursor.com,CURSOR")
+    document["rules"].insert(cursor_index, "DOMAIN-SUFFIX,unmeasured.cursor.com,DIRECT")
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="out-of-sample Cursor"):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].insert(1, "GEOSITE,cn,REJECT")
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="GEOSITE,cn must route DIRECT"):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].insert(1, "IP-CIDR,0.0.0.0/0,REJECT,no-resolve")
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError):
+        config.audit(broken, mode="tun")
+
+    document = yaml.safe_load(_render("tun"))
+    rule = "DOMAIN-SUFFIX,cursor.com,CURSOR"
+    document["rules"].remove(rule)
+    document["rules"].insert(document["rules"].index("GEOSITE,cn,DIRECT") + 1, rule)
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError, match="must precede the domestic"):
         config.audit(broken, mode="tun")
 
 
@@ -736,12 +774,17 @@ def test_audit_and_converter_reject_skip_cert_verify():
     with pytest.raises(config.RenderError, match="certificate verification"):
         config.audit(broken, mode="tun")
 
-    # The rendered production config carries no verification weakening and no
-    # command-line ``-k`` anywhere.
+    # The rendered config never weakens verification: no literal bypass may
+    # appear, and every runtime provider *forces* verification through its
+    # override block - the only knob that also reaches the http providers
+    # mihomo fetches and parses itself.
     rendered = _render("tun")
-    assert "skip-cert-verify" not in rendered
+    assert re.search(r"skip-cert-verify\s*:\s*(?:true|yes|on)\b", rendered, re.I) is None
     document = yaml.safe_load(rendered)
-    for provider in (document.get("proxy-providers") or {}).values():
+    providers = document.get("proxy-providers") or {}
+    assert providers, "the render must declare proxy providers"
+    for provider in providers.values():
+        assert provider.get("override") == {"skip-cert-verify": False}
         assert "skip-cert-verify" not in (provider.get("health-check") or {})
 
     document = yaml.safe_load(_render("tun"))

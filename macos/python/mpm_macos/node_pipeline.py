@@ -236,15 +236,32 @@ def _kernel_gate(layout: Layout) -> None:
     """Refuse to hand a reload to a kernel below the supported floor.
 
     Both the provider reload and ``/configs`` make the *running* kernel parse
-    fresh input, so the binary executing the config - not just the one that
-    rendered it - must satisfy the same capability floor as ``configure``.
+    fresh input, so it is the running controller version - not the on-disk
+    binary that rendered the config - that must satisfy the capability floor.
+    A core started from an older/downgraded binary would otherwise be handed
+    config it cannot honour (no fail-closed ``REJECT``), so the live
+    ``/version`` is authoritative and an unreachable controller is a refusal,
+    never an implicit pass.
     """
-    from mpm_common.executor import Executor
-
-    binary = context_mod.resolve_runtime_binary(layout)
-    if not binary:
-        raise RuntimeError("installed mihomo binary is missing")
-    config.require_kernel_capability(binary, Executor())
+    _controller, secret = _controller_api(layout)
+    try:
+        payload = _api_json("/version", secret)
+    except Exception as exc:  # noqa: BLE001 - cannot confirm -> refuse
+        raise RuntimeError(
+            "cannot confirm the running kernel version; reload refused"
+        ) from exc
+    version_text = ""
+    if isinstance(payload, dict):
+        version_text = str(payload.get("version") or "")
+    version = config.parse_controller_version(version_text)
+    if version is None:
+        raise RuntimeError("running kernel reported an unrecognised version")
+    if version < config.MIN_SUPPORTED_MIHOMO:
+        required = ".".join(str(part) for part in config.MIN_SUPPORTED_MIHOMO)
+        found = ".".join(str(part) for part in version)
+        raise RuntimeError(
+            f"running kernel {found} is below the supported floor {required}"
+        )
 
 
 def maybe_refresh_provider(layout: Layout, *,

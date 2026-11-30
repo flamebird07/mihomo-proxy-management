@@ -421,6 +421,23 @@ def test_start_already_running_disable_readback_failure_fails_safe(tmp_path):
     assert any("disable" in warning or "override" in warning for warning in report.warnings)
 
 
+def test_start_rejects_a_running_kernel_below_the_floor(tmp_path):
+    """The on-disk binary can be new while the *running* core is old; a bare
+    UNCHANGED would certify a kernel without the fail-closed REJECT contract."""
+    ctx, harness, _network = _installed(tmp_path)
+    ctx.tun_observer = _tun_sequence(NO_TUN, WITH_TUN)
+    lifecycle.start(ctx, quiet=True)
+    assert harness.running is True
+
+    ctx.controller_factory = lambda secret: FakeController(version="1.19.10")
+    report = lifecycle.start(ctx, quiet=True)
+
+    assert report.status == "FAILED"
+    assert report.exit_code not in (0, None)
+    assert harness.loaded is False, "a below-floor running core is stopped"
+    assert any("below the required" in warning for warning in report.warnings)
+
+
 # ---- start: failure is FAILED, never a mixed takeover ---------------------
 
 
@@ -703,9 +720,13 @@ def test_uninstall_disables_a_job_even_when_bootout_fails(tmp_path):
     assert any("uninstall incomplete" in warning for warning in report.warnings)
 
 
-def test_uninstall_keeps_plists_and_snapshot_when_stop_is_not_confirmed(tmp_path, monkeypatch):
-    """A stop that cannot be confirmed is a DEGRADED teardown, never file loss:
-    the plists stay as the retry assets and the snapshot is not removed."""
+def test_uninstall_keeps_retry_assets_but_blocks_snapshot_on_failure(tmp_path, monkeypatch):
+    """A stop that cannot be confirmed is a DEGRADED teardown, never file loss.
+
+    The complete retry assets (every job plist *and* the programs they launch)
+    stay so a later uninstall can finish, but the diagnostics snapshot and its
+    plist are removed so a stale deployment cannot be read or re-published.
+    """
     ctx, _harness, _network = _installed(tmp_path)
     diagnostics_dir = Path(ctx.layout.diagnostics_dir)
     diagnostics_dir.mkdir(parents=True, exist_ok=True)
@@ -721,9 +742,36 @@ def test_uninstall_keeps_plists_and_snapshot_when_stop_is_not_confirmed(tmp_path
     report = lifecycle.uninstall(ctx, quiet=True)
 
     assert report.status == "DEGRADED"
+    # Retry assets: the job plists and the program they launch must survive.
     assert os.path.exists(ctx.layout.plist), "the core plist is the retry asset"
-    assert os.path.exists(ctx.layout.snapshot_plist)
-    assert os.path.exists(ctx.layout.diagnostics_snapshot)
+    assert os.path.exists(ctx.layout.cli_entry), "the program is part of the retry assets"
+    assert os.path.exists(ctx.layout.libexec)
+    # Snapshot blocked on both sides: not readable, not re-publishable.
+    assert not os.path.exists(ctx.layout.diagnostics_snapshot)
+    assert not os.path.exists(ctx.layout.snapshot_plist)
+
+
+def test_uninstall_reads_back_each_sub_job_disable(tmp_path, monkeypatch):
+    """A sub-job whose disable override does not stick is a shutdown failure."""
+    ctx, _harness, _network = _installed(tmp_path)
+
+    class _StubbornJob:
+        def bootout(self):
+            pass
+
+        def disable(self):
+            pass
+
+        def is_disabled(self):
+            return False
+
+    monkeypatch.setattr(lifecycle, "_node_pipeline_launchd", lambda _ctx: _StubbornJob())
+
+    report = lifecycle.uninstall(ctx, quiet=True)
+
+    assert report.status == "DEGRADED"
+    assert any("node-pipeline disable override was not confirmed" in w for w in report.warnings)
+    assert any("uninstall incomplete" in w for w in report.warnings)
 
 
 def test_start_runs_the_kernel_gate_even_for_a_running_core(tmp_path):

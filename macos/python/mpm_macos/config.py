@@ -154,7 +154,27 @@ FAIL_CLOSED_MEMBER = "REJECT"
 #: builds returned COMPATIBLE for an empty provider pool; such a kernel must
 #: never be deployed.
 MIN_SUPPORTED_MIHOMO = (1, 19, 32)
+
+#: Every runtime provider (``http`` or ``file``) must reject an insecure TLS
+#: peer.  ``convert_sub.py`` already strips ``skip-cert-verify`` from the
+#: provider *files* it writes, but it never sees nodes the kernel fetches for
+#: itself (the subscription and every CURSOR provider are ``type: http`` and are
+#: downloaded by mihomo).  mihomo's ``override`` block is applied by
+#: ``adapter/provider.NewProxiesParser`` to every node *before* it is parsed, for
+#: both http and file providers, so ``skip-cert-verify: false`` is the only lever
+#: that forces verification on the nodes the converter cannot reach.  A node
+#: that shipped ``skip-cert-verify: true`` is thereby forced back to verifying
+#: the certificate.  Verified against the pinned v1.19.34 kernel.
+PROVIDER_OVERRIDE: dict[str, Any] = {"skip-cert-verify": False}
+_SKIP_CERT_TRUE = re.compile(r"skip-cert-verify\s*:\s*(?:true|yes|on)\b", re.IGNORECASE)
 _KERNEL_VERSION_RE = re.compile(r"\bv(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
+#: The live controller reports a *bare* dotted version (``{"version":
+#: "1.19.34"}``) rather than the ``Mihomo Meta v1.19.34`` CLI banner, so the
+#: running-kernel gate needs a parser that accepts either form.  Leading zeros
+#: are rejected to match the diagnostics whitelist.
+_CONTROLLER_VERSION_RE = re.compile(
+    r"^v?((?:0|[1-9]\d{0,3}))\.((?:0|[1-9]\d{0,3}))\.((?:0|[1-9]\d{0,3}))$"
+)
 
 #: mihomo's own fake-ip range.  198.18.0.0/16 belongs to Nextin's
 #: NetworkExtension (utun 198.18.0.1); overlapping it split DNS and routes.
@@ -266,6 +286,7 @@ def render(
             "lazy": PROVIDER_HEALTHCHECK_LAZY,
         }
     )
+    provider["override"] = dict(PROVIDER_OVERRIDE)
 
     _add_cursor_providers(
         providers,
@@ -311,6 +332,7 @@ def render(
         providers[VALID_PROVIDER_NAME] = {
             "type": "file",
             "path": VALID_PROVIDER_PATH,
+            "override": dict(PROVIDER_OVERRIDE),
             "health-check": {
                 "enable": True,
                 "url": US_FAST_URL,
@@ -324,6 +346,7 @@ def render(
         providers["source1-local"] = {
             "type": "file",
             "path": source1_supplement_path,
+            "override": dict(PROVIDER_OVERRIDE),
             "health-check": dict(health_check),
         }
         for group in document["proxy-groups"]:
@@ -368,6 +391,7 @@ def _add_cursor_providers(
             "path": os.path.join(provider_dir, file_name),
             "interval": interval_seconds,
             "filter": policy.CURSOR_ORDER_FILTER,
+            "override": dict(PROVIDER_OVERRIDE),
             "health-check": {
                 "enable": True,
                 "url": url,
@@ -521,20 +545,32 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
         },
     )
 
-    # Fail closed on an all-dead provider pool: mihomo returns ``proxies[0]``
-    # when no member is alive, so an explicit leading REJECT is the only member
-    # order that turns "all dead" into REJECT instead of a dead dial.  The
-    # US -> JP -> other ordering is carried by the dedicated provider's own
-    # ``filter`` (mihomo applies it at parse time, before the static member),
-    # never by a group-level filter: with several group filters the kernel
-    # re-sorts the joined member list and the trailing ``.*`` bucket moves the
-    # leading REJECT away from position 0.
+    # Fail closed on both an empty *and* a first-probe-unknown CURSOR pool.
+    #
+    # A ``fallback`` group picks the first member whose ``alive`` flag is true
+    # (``adapter/outboundgroup/fallback.go:105``).  mihomo initialises every
+    # proxy with ``alive = true`` and only flips it once a probe has run
+    # (``adapter/adapter.go:286``), so a freshly loaded / hot-reloaded pool is
+    # "alive" before its first health check - a fallback would dial an *unknown*
+    # node.  ``url-test`` instead selects on the measured delay, and an unprobed
+    # node reports the ``0xffff`` sentinel, i.e. never lower than the leading
+    # REJECT, so an unprobed node can never win (``urltest.go:118``).  With the
+    # built-in REJECT prepended as the first static member (``parser.go:183``
+    # prepends the ``proxies:`` compatibility provider) the group therefore
+    # returns REJECT until a real node has a *measured, successful* delay, and
+    # also falls back to ``proxies[0]`` (REJECT) when every member is dead - the
+    # all-dead and unknown cases are both REJECT, never a silent dead dial.
+    #
+    # The US -> JP -> other preference still lives on the dedicated provider's
+    # ``filter`` (applied at parse time); ``url-test`` only reorders nodes that
+    # have already proven alive, so it never reintroduces the ordering bug the
+    # group-level filter caused.
     for group_name, (provider_name, _file) in CURSOR_PROVIDERS.items():
         _replace_group(
             groups,
             {
                 "name": group_name,
-                "type": "fallback",
+                "type": "url-test",
                 "use": [provider_name],
                 "proxies": [FAIL_CLOSED_MEMBER],
                 "empty-fallback": "REJECT",
@@ -675,9 +711,20 @@ def _rule_target(parts: list[str]) -> str:
     return parts[2].upper() if len(parts) > 2 else ""
 
 
+def _cursor_suffix_domains() -> tuple[str, ...]:
+    """Domains carrying a ``DOMAIN-SUFFIX,<domain>,CURSOR`` rule."""
+    domains: list[str] = []
+    for rule in CURSOR_RULES:
+        parts = _rule_parts(rule)
+        if len(parts) >= 3 and parts[0].upper() == "DOMAIN-SUFFIX":
+            domains.append(parts[1].lower())
+    return tuple(domains)
+
+
 def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -> None:
     """Kernel-semantics rule audit: allowlists, targets and first-match order."""
     geoip_tags: list[str] = []
+    geosite_cn = 0
     targets = set(groups) | {"DIRECT", FAIL_CLOSED_MEMBER}
     for index, rule in enumerate(rules):
         parts = _rule_parts(rule)
@@ -710,6 +757,17 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
                 value in GEOSITE_TAGS,
                 f"rules[{index}] uses a GEOSITE outside the policy allowlist ({value})",
             )
+            # Domestic categories must answer DIRECT: a ``GEOSITE,cn,REJECT``
+            # (or any proxy) placed before the measured Cursor rules would
+            # silently black-hole domestic traffic and, depending on position,
+            # reroute the direct policy.  ``private`` is the LAN/local range.
+            if value in ("cn", "private"):
+                require(
+                    target == "DIRECT",
+                    f"rules[{index}] GEOSITE,{value} must route DIRECT",
+                )
+            if value == "cn":
+                geosite_cn += 1
         elif head == "GEOIP":
             require(
                 value in GEOIP_TAGS,
@@ -724,14 +782,34 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
             )
         elif head.startswith("IP-CIDR"):
             try:
-                ipaddress.ip_network(value, strict=False)
+                network = ipaddress.ip_network(value, strict=False)
             except ValueError as exc:
                 raise RenderError(f"config audit failed: rules[{index}] is not a CIDR") from exc
+            # A wide CIDR (a whole /0-/8) swallows the measured hosts before
+            # their DOMAIN rules can run, so only host-scoped blocks are
+            # allowed.  They must never REJECT: that would turn a stray match
+            # into a silent black hole instead of an explicit proxy/foreign
+            # route.
+            floor = 24 if network.version == 4 else 120
+            require(
+                network.prefixlen >= floor,
+                f"rules[{index}] IP-CIDR {value} is broader than /{floor} "
+                "(a wide range would shadow the measured host rules)",
+            )
+            require(
+                target != FAIL_CLOSED_MEMBER,
+                f"rules[{index}] IP-CIDR must not target the fail-closed member",
+            )
 
     require(
         sorted(geoip_tags) == ["cn", "private"],
         "there must be exactly one GEOIP,private and one GEOIP,cn rule "
         "(conflicting GEOIP rules change the direct-route verdict)",
+    )
+    require(
+        geosite_cn == 1,
+        "there must be exactly one GEOSITE,cn rule (conflicting domestic rules "
+        "change the direct-route verdict)",
     )
 
 
@@ -763,10 +841,21 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
     if secret is not None:
         require(document.get("secret") == secret, "rendered secret does not match the input")
     require(not document.get("proxies"), "the rendered config must not inline proxy nodes")
+    # Certificate verification must be *forced*, not merely absent: every runtime
+    # provider carries ``override.skip-cert-verify: false`` (the only knob that
+    # also reaches nodes mihomo fetches itself), and no literal bypass
+    # (``skip-cert-verify: true``) may survive anywhere in the document.
     require(
-        "skip-cert-verify" not in text,
+        _SKIP_CERT_TRUE.search(text) is None,
         "the rendered config must never disable certificate verification",
     )
+    for provider_name, payload in (document.get("proxy-providers") or {}).items():
+        require(
+            isinstance(payload, dict)
+            and payload.get("override") == {"skip-cert-verify": False},
+            f"provider {provider_name} must force certificate verification "
+            "(override.skip-cert-verify: false)",
+        )
     require(
         document.get("geo-auto-update") is False,
         "geo-auto-update must be false (mihomo -t must never download geo data)",
@@ -832,9 +921,37 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         found = _first_domain_rule(rules, host)
         require(found is not None, f"{host} must match a rule")
         require(
-            not found[1].rsplit(",", 1)[-1].strip().upper() == "DIRECT",
+            _rule_target(_rule_parts(found[1])) != "DIRECT",
             f"{host} must never be answered by DIRECT",
         )
+    # Out-of-sample Cursor subdomains: a ``DOMAIN-SUFFIX,...,CURSOR`` rule must
+    # cover *every* host under each Cursor apex, not only the measured samples.
+    # A counterexample such as ``unmeasured.cursor.com`` matching a DIRECT (or
+    # default) rule means a newly-seen Cursor endpoint would silently leak
+    # around the proxied group, so it must first-match CURSOR itself.
+    for domain in _cursor_suffix_domains():
+        synthetic = f"unmeasured.{domain}"
+        found = _first_domain_rule(rules, synthetic)
+        require(
+            found is not None and _rule_target(_rule_parts(found[1])) == "CURSOR",
+            f"out-of-sample Cursor host {synthetic} must route to CURSOR",
+        )
+    # The Cursor suffix rules must be evaluated before the domestic DIRECT
+    # rules; otherwise a top-level ``GEOSITE,cn``/``GEOIP,cn`` that happened to
+    # overlap a Cursor address would win and send it DIRECT.
+    domestic_rules = [
+        rule
+        for rule in ("GEOSITE,cn,DIRECT", "GEOIP,cn,DIRECT,no-resolve")
+        if rule in rules
+    ]
+    if domestic_rules:
+        first_domestic = min(rules.index(rule) for rule in domestic_rules)
+        for rule in CURSOR_RULES:
+            if rule in rules:
+                require(
+                    rules.index(rule) < first_domestic,
+                    f"{rule} must precede the domestic DIRECT rules",
+                )
     for host in ("www.baidu.com", "example.cn", "www.qq.com"):
         found = _first_domain_rule(rules, host)
         require(
@@ -887,6 +1004,10 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
     known_members = set(groups) | {"DIRECT", FAIL_CLOSED_MEMBER}
     for name, group in groups.items():
         require(
+            group.get("type") in ("select", "fallback", "url-test"),
+            f"{name} must be a select/fallback/url-test group",
+        )
+        require(
             not group.get("include-all"),
             f"{name} must not include every provider (include-all)",
         )
@@ -909,6 +1030,14 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
             require(
                 provider_name in known_providers,
                 f"{name} draws from an unknown provider {provider_name!r}",
+            )
+            # A *known* name is not enough: the provider must be actually
+            # declared for this render (``node-valid``/``source1-local`` exist
+            # only in their modes).  Otherwise a group would draw from a
+            # provider mihomo cannot resolve and the whole config fails to load.
+            require(
+                provider_name in declared,
+                f"{name} draws from an undeclared provider {provider_name!r}",
             )
     supplement = document["proxy-providers"].get("source1-local")
     if supplement is not None:
@@ -963,10 +1092,13 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         provider_name, _file = CURSOR_PROVIDERS[name]
         group = groups.get(name)
         require(isinstance(group, dict), f"missing proxy group {name}")
-        require(group.get("type") == "fallback", f"{name} must be a fallback group")
+        require(
+            group.get("type") == "url-test",
+            f"{name} must be a url-test group (a fallback would dial an unprobed node)",
+        )
         require(
             group.get("proxies") == [FAIL_CLOSED_MEMBER],
-            f"{name} must begin with {FAIL_CLOSED_MEMBER} (all-dead pool must reject)",
+            f"{name} must begin with {FAIL_CLOSED_MEMBER} (all-dead/unknown pool must reject)",
         )
         require("DIRECT" not in (group.get("proxies") or []), f"{name} must never contain DIRECT")
         require(
@@ -986,6 +1118,10 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         cursor = declared.get(provider_name)
         require(isinstance(cursor, dict), f"missing cursor provider '{provider_name}'")
         require(cursor.get("type") == "http", f"{provider_name} must be an http provider")
+        require(
+            cursor.get("override") == {"skip-cert-verify": False},
+            f"{provider_name} must force certificate verification",
+        )
         require(
             cursor.get("url") == provider.get("url"),
             f"{provider_name} must fetch the same subscription",
@@ -1332,6 +1468,14 @@ def parse_kernel_version(text: str) -> tuple[int, int, int] | None:
     return tuple(int(part) for part in match.groups())
 
 
+def parse_controller_version(text: str) -> tuple[int, int, int] | None:
+    """Controller ``/version`` value (``1.19.34`` or ``v1.19.34``) -> tuple."""
+    match = _CONTROLLER_VERSION_RE.fullmatch(str(text or "").strip())
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
 def require_kernel_capability(binary: str, executor: Executor) -> tuple[int, int, int]:
     """Refuse deployment on kernels without the fail-closed group contract.
 
@@ -1430,6 +1574,7 @@ __all__ = [
     "load_template",
     "provider_interval_seconds",
     "provider_node_names",
+    "parse_controller_version",
     "parse_kernel_version",
     "render",
     "require_kernel_capability",

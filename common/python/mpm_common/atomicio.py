@@ -294,11 +294,21 @@ def read_regular_beneath(
         os.close(descriptor)
 
 
-def write_atomic_beneath(anchor: str, path: str, content: str | bytes, *, mode: int) -> None:
+def write_atomic_beneath(
+    anchor: str,
+    path: str,
+    content: str | bytes,
+    *,
+    mode: int,
+    validate: "Callable[[os.stat_result], None] | None" = None,
+) -> None:
     """Atomically replace ``path`` below ``anchor`` (symlink/FIFO safe).
 
     An existing target must be a regular file: replacing a FIFO or a device
-    node is refused instead of silently unlinking it.
+    node is refused instead of silently unlinking it.  ``validate`` runs on the
+    ``fstat`` of the *same open descriptor* that was just written and
+    ``fchmod``-ed, *before* the atomic replace, so ownership/mode are checked
+    with no window in which a swap could land between the write and the check.
     """
     data = normalize_text(content).encode("utf-8") if isinstance(content, str) else content
     descriptor, name = open_parent_beneath(anchor, path)
@@ -317,11 +327,15 @@ def write_atomic_beneath(anchor: str, path: str, content: str | bytes, *, mode: 
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
+                # Check the very descriptor we wrote: fchmod first so the
+                # validated mode is the installed mode (umask cannot skew it).
+                os.fchmod(handle.fileno(), mode)
+                if validate is not None:
+                    validate(os.fstat(handle.fileno()))
         except BaseException:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp, dir_fd=descriptor)
             raise
-        os.chmod(tmp, mode, dir_fd=descriptor)
         os.replace(tmp, name, src_dir_fd=descriptor, dst_dir_fd=descriptor)
     finally:
         os.close(descriptor)

@@ -17,6 +17,7 @@ INACTIVE``.
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -32,6 +33,21 @@ CONTROLLER_PORT = 9090
 BASE_URL = f"http://{CONTROLLER_HOST}:{CONTROLLER_PORT}"
 
 USER_AGENT = "mihomo-proxy-management/3.0"
+
+#: A failure that originates from an internal exception is reported by this
+#: fixed code, never by the exception body (which can carry a path, URL or
+#: token).  This is the single value both the text and JSON egress see.
+INTERNAL_REASON = "reason=internal"
+
+#: A version published to the egress must look like ``1.19.34`` / ``v1.19.34``
+#: and nothing else; a controller that answers arbitrary text is reported as
+#: ``unknown`` rather than echoed.
+_VERSION_TOKEN = re.compile(r"^v?\d{1,3}\.\d{1,3}\.\d{1,3}$")
+
+
+def _version_token(value: Any) -> str:
+    text = str(value or "").strip()
+    return text if _VERSION_TOKEN.match(text) else "unknown"
 
 HEALTH_OK = "OK"
 HEALTH_DEGRADED = "DEGRADED"
@@ -242,8 +258,10 @@ def readiness(
             if version:
                 return version
             last_error = "empty /version response"
-        except (ControllerError, FailClosed) as exc:
-            last_error = HOST.text(str(exc))[:120]
+        except (ControllerError, FailClosed):
+            # The exception body is dropped: only the fixed internal code
+            # leaves this module.
+            last_error = INTERNAL_REASON
         sleeper(interval)
     raise NotReady(f"authenticated readiness check failed ({last_error})")
 
@@ -272,9 +290,10 @@ def _node_alive_flags(
         # *our* budget - not a broken endpoint - so it is not recorded as a
         # provider error (there is no time left for a /version re-check either).
         return flags
-    except (ControllerError, FailClosed) as exc:
+    except (ControllerError, FailClosed):
         if errors is not None:
-            errors.append(HOST.text(str(exc))[:120] or type(exc).__name__)
+            # A fixed code only: the exception body could carry probe URLs.
+            errors.append(INTERNAL_REASON)
         return flags
     proxies = payload.get("proxies") if isinstance(payload, dict) else None
     if not isinstance(proxies, dict):
@@ -282,8 +301,11 @@ def _node_alive_flags(
             errors.append("/proxies returned no proxy table")
         return flags
     for name, info in proxies.items():
-        if isinstance(info, dict) and "alive" in info:
-            flags[str(name)] = bool(info["alive"])
+        # Only a real JSON boolean is liveness evidence.  ``bool("false")`` is
+        # ``True``, so a string "false" (or any truthy-looking value) would
+        # masquerade as alive; such an entry is treated as *unknown* (absent).
+        if isinstance(info, dict) and isinstance(info.get("alive"), bool):
+            flags[str(name)] = info["alive"]
     return flags
 
 
@@ -293,7 +315,8 @@ def _provider_nodes(info: dict[str, Any]) -> list[tuple[str, bool | None]]:
     for item in raw if isinstance(raw, list) else []:
         if isinstance(item, dict):
             name = str(item.get("name") or "")
-            alive = bool(item["alive"]) if "alive" in item else None
+            raw_alive = item.get("alive")
+            alive = raw_alive if isinstance(raw_alive, bool) else None
         else:
             name = str(item)
             alive = None
@@ -372,26 +395,26 @@ def evaluate(
     data: dict[str, Any] = {"mode": mode, "provider": provider}
     try:
         version = client.version()
-    except (ControllerError, FailClosed) as exc:
+    except (ControllerError, FailClosed):
         return HealthReport(
-            HEALTH_FAILED, reasons + [f"controller unreachable: {HOST.text(str(exc))[:120]}"], data
+            HEALTH_FAILED, reasons + [f"controller unreachable ({INTERNAL_REASON})"], data
         )
-    data["version"] = str(version.get("version") or "unknown")
+    data["version"] = _version_token(version.get("version"))
 
     if healthcheck:
         try:
             client.healthcheck(provider)
-        except (ControllerError, FailClosed) as exc:
-            reasons.append(f"provider healthcheck failed: {HOST.text(str(exc))[:120]}")
+        except (ControllerError, FailClosed):
+            reasons.append(f"provider healthcheck failed ({INTERNAL_REASON})")
             data["healthcheck"] = "failed"
             return HealthReport(HEALTH_FAILED, reasons, data)
         data["healthcheck"] = "ok"
 
     try:
         summary = provider_summary(client)
-    except (ControllerError, FailClosed) as exc:
+    except (ControllerError, FailClosed):
         return HealthReport(
-            HEALTH_FAILED, reasons + [f"provider state unreadable: {HOST.text(str(exc))[:120]}"], data
+            HEALTH_FAILED, reasons + [f"provider state unreadable ({INTERNAL_REASON})"], data
         )
 
     info = summary.get(provider)
@@ -526,10 +549,10 @@ def evaluate_with_deadline(
             )
         return HealthReport(
             HEALTH_FAILED,
-            reasons + [f"controller unreachable: {HOST.text(str(exc))[:120]}"],
+            reasons + [f"controller unreachable ({INTERNAL_REASON})"],
             _health_data(mode, provider),
         )
-    data = _health_data(mode, provider, version=str(version.get("version") or "unknown"))
+    data = _health_data(mode, provider, version=_version_token(version.get("version")))
 
     trigger_timeout = request_timeout(healthcheck_timeout)
     if trigger_timeout <= 0:
@@ -543,12 +566,12 @@ def evaluate_with_deadline(
     try:
         client.healthcheck(provider, timeout=trigger_timeout)
         data["healthcheck"] = "ok"
-    except (ControllerError, FailClosed, TimeoutError, OSError) as exc:
+    except (ControllerError, FailClosed, TimeoutError, OSError):
         # The endpoint answered nothing within the short timeout, or the
         # socket aborted: the provider test was still started.  /version
         # succeeded above, so this is not "controller unreachable".
         data["healthcheck"] = "triggered"
-        data["healthcheck_error"] = HOST.text(str(exc))[:120]
+        data["healthcheck_error"] = INTERNAL_REASON
 
     rounds = 0
     info: dict[str, Any] | None = None
@@ -569,14 +592,13 @@ def evaluate_with_deadline(
             return None
         try:
             client.version(timeout=recheck_timeout)
-        except (ControllerError, FailClosed, TimeoutError, OSError) as version_exc:
+        except (ControllerError, FailClosed, TimeoutError, OSError):
             # The re-check failed too: the controller really is gone.
             data["rounds"] = round_no
             data["provider_error"] = provider_error
             return HealthReport(
                 HEALTH_FAILED,
-                reasons
-                + ["controller unreachable: " + HOST.text(str(version_exc))[:120]],
+                reasons + [f"controller unreachable ({INTERNAL_REASON})"],
                 data,
             )
         return None
@@ -596,13 +618,13 @@ def evaluate_with_deadline(
         except DeadlineExceeded:
             expired = True
             break
-        except (ControllerError, FailClosed, TimeoutError, OSError) as exc:
+        except (ControllerError, FailClosed, TimeoutError, OSError):
             # A failing provider endpoint is *not* proof that the controller
             # is gone: ``/version`` is the only reachability test.  A provider
             # that keeps answering HTTP 500 while ``/version`` is fine must be
             # reported as unreadable state, never as an unreachable
             # controller (the 2026-11-14 misdiagnosis, one layer down).
-            last_error = HOST.text(str(exc))[:120]
+            last_error = INTERNAL_REASON
             failure = controller_gone(rounds, last_error)
             if failure is not None:
                 return failure

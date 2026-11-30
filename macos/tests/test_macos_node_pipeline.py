@@ -475,6 +475,42 @@ def test_core_reload_is_refused_when_the_running_kernel_is_below_floor(tmp_path)
     assert any("core reload skipped" in line for line in lines)
 
 
+def test_kernel_gate_uses_the_live_controller_version(tmp_path, monkeypatch):
+    """The gate reads the *running* controller ``/version``, not the disk file."""
+    layout = _ready(tmp_path)
+    seen: list[str] = []
+
+    def fake_api(path, _secret, method="GET", body=None):
+        seen.append(path)
+        return {"version": "1.19.34"}
+
+    monkeypatch.setattr(node_pipeline, "_api_json", fake_api)
+    node_pipeline._kernel_gate(layout)
+    assert seen == ["/version"]
+
+
+def test_kernel_gate_refuses_a_below_floor_running_kernel(tmp_path, monkeypatch):
+    layout = _ready(tmp_path)
+    monkeypatch.setattr(
+        node_pipeline,
+        "_api_json",
+        lambda *_a, **_k: {"version": "1.19.10"},
+    )
+    with pytest.raises(RuntimeError, match="below the supported floor"):
+        node_pipeline._kernel_gate(layout)
+
+
+def test_kernel_gate_refuses_when_the_controller_is_unreachable(tmp_path, monkeypatch):
+    layout = _ready(tmp_path)
+
+    def down(*_a, **_k):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(node_pipeline, "_api_json", down)
+    with pytest.raises(RuntimeError, match="cannot confirm the running kernel"):
+        node_pipeline._kernel_gate(layout)
+
+
 def test_gpt_logs_never_echo_node_names(tmp_path):
     """Node names can carry a subscription marker; logs only carry fingerprints."""
     layout = _ready(tmp_path)
