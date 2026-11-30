@@ -708,12 +708,20 @@ def test_uninstall_purge_wrong_exit_code_is_degraded_and_retains_state(tmp_path)
     (113, 'Could not find service "com.mihomo-proxy-management.core" in domain for user/501', "DEGRADED"),
     (113, 'Could not find service "other.label" in domain for system', "DEGRADED"),
 ])
-def test_uninstall_print_missing_response_boundaries(tmp_path, code, response, expected):
+def test_uninstall_print_missing_response_boundaries(tmp_path, monkeypatch, code, response, expected):
     ctx, harness, _network = _installed(tmp_path)
     before = {
         str(path.relative_to(ctx.layout.root)): path.read_bytes()
         for path in Path(ctx.layout.root).rglob("*") if path.is_file()
     }
+    removal_calls: list[str] = []
+    original_remove = lifecycle.remove_if_present
+
+    def recording_remove(path):
+        removal_calls.append(path)
+        return original_remove(path)
+
+    monkeypatch.setattr(lifecycle, "remove_if_present", recording_remove)
 
     def respond(argv):
         if argv[-1].endswith("com.mihomo-proxy-management.core"):
@@ -723,10 +731,22 @@ def test_uninstall_print_missing_response_boundaries(tmp_path, code, response, e
     ctx.executor.set("launchctl print", respond)
     report = lifecycle.uninstall(ctx, purge=True, quiet=True)
     assert report.status == expected
+    layout = ctx.layout
+    full_removal_set = {
+        layout.plist, layout.boot_plist, layout.feishu_sync_plist,
+        layout.xigua_ippool_plist, layout.node_pipeline_plist,
+        layout.snapshot_plist, layout.diagnostics_snapshot,
+        layout.cli_entry, layout.switch_entry, layout.libexec,
+        layout.share, layout.support, layout.run_dir,
+    }
+    assert len(full_removal_set) == 13
     if expected == "OK":
+        assert set(removal_calls) == full_removal_set
+        assert len(removal_calls) == len(full_removal_set)
         assert not os.path.exists(ctx.layout.support)
         assert not os.path.exists(ctx.layout.run_dir)
     else:
+        assert removal_calls == []
         after = {
             str(path.relative_to(ctx.layout.root)): path.read_bytes()
             for path in Path(ctx.layout.root).rglob("*") if path.is_file()
@@ -737,7 +757,7 @@ def test_uninstall_print_missing_response_boundaries(tmp_path, code, response, e
 def test_launchd_parse_print_does_not_take_fields_from_following_block():
     text = "system/demo = {\n}\n state = running\n pid = 42\n"
     with pytest.raises(FailClosed):
-        launchdctl.parse_print(text, label="com.mihomo-proxy-management.core", domain="system")
+        launchdctl.parse_print(text, label="demo", domain="system")
 
 
 def test_launchd_parse_print_does_not_skip_a_malformed_first_service_header():
