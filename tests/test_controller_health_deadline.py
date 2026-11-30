@@ -339,6 +339,8 @@ def test_unreachable_controller_is_reported_as_unreachable():
 
     assert report.state == HEALTH_FAILED
     assert report.reasons[0].startswith("controller unreachable:")
+    # The exception body is mapped to the shared internal code and never leaks.
+    assert "reason=internal" in report.reasons[0]
     assert "healthcheck" not in report.data
     assert clock.sleeps == []
 
@@ -358,10 +360,9 @@ def test_provider_http_500_with_a_live_version_is_unreadable_state():
     report = _evaluate(client, clock, deadline_seconds=3.0)
 
     assert report.state == HEALTH_FAILED
-    assert report.reasons == [
-        "provider state unreadable: "
-        "controller returned HTTP 500 for GET /providers/proxies"
-    ]
+    assert report.reasons == ["provider state unreadable: reason=internal"]
+    # P1-5: the HTTP detail is an exception body; only the internal code leaves.
+    assert "HTTP 500" not in report.reasons[0]
     versions = [item for item in captured if item["path"] == "/version"]
     assert len(versions) > 1, "a failed poll must be re-checked against /version"
     assert clock.now == pytest.approx(3.0)
@@ -383,10 +384,10 @@ def test_controller_dying_mid_poll_is_reported_unreachable():
 
     assert report.state == HEALTH_FAILED
     assert report.reasons[0].startswith("controller unreachable: ")
-    assert "connection refused" in report.reasons[0]
-    assert report.data["provider_error"].startswith(
-        "controller returned HTTP 500 for GET /providers/proxies"
-    )
+    assert "reason=internal" in report.reasons[0]
+    # Neither the socket error nor the HTTP status (exception bodies) leaks.
+    assert "connection refused" not in report.reasons[0]
+    assert report.data["provider_error"] == "reason=internal"
     assert clock.now < 3.0, "an unreachable controller is reported at once"
 
 
@@ -402,9 +403,9 @@ def test_a_read_provider_that_then_fails_is_not_reported_as_unreachable():
         "no alive node in provider subscription after 3s (2 nodes tested)"
     )
     assert (
-        "provider state unreadable after the last successful read: "
-        "controller returned HTTP 500 for GET /providers/proxies"
+        "provider state unreadable after the last successful read: reason=internal"
     ) in report.reasons[0]
+    assert "HTTP 500" not in report.reasons[0]
 
 
 def test_version_recheck_never_exceeds_the_total_deadline():
@@ -491,12 +492,9 @@ def test_proxies_500_with_a_live_version_is_unreadable_state():
     report = _evaluate(client, clock, deadline_seconds=3.0)
 
     assert report.state == HEALTH_FAILED
-    assert report.reasons == [
-        "provider state unreadable: controller returned HTTP 500 for GET /proxies"
-    ]
-    assert report.data["provider_error"].startswith(
-        "controller returned HTTP 500 for GET /proxies"
-    )
+    assert report.reasons == ["provider state unreadable: reason=internal"]
+    assert "HTTP 500" not in report.reasons[0]
+    assert report.data["provider_error"] == "reason=internal"
     versions = [item for item in captured if item["path"] == "/version"]
     assert len(versions) > 1, "a failing /proxies must be re-checked against /version"
     assert clock.now == pytest.approx(3.0)
@@ -515,10 +513,9 @@ def test_proxies_500_and_a_dead_version_is_unreachable():
 
     assert report.state == HEALTH_FAILED
     assert report.reasons[0].startswith("controller unreachable: ")
-    assert "connection refused" in report.reasons[0]
-    assert report.data["provider_error"].startswith(
-        "controller returned HTTP 500 for GET /proxies"
-    )
+    assert "reason=internal" in report.reasons[0]
+    assert "connection refused" not in report.reasons[0]
+    assert report.data["provider_error"] == "reason=internal"
     assert clock.now < 3.0, "an unreachable controller is reported at once"
 
 

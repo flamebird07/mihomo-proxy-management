@@ -397,7 +397,7 @@ def evaluate(
         version = client.version()
     except (ControllerError, FailClosed):
         return HealthReport(
-            HEALTH_FAILED, reasons + [f"controller unreachable ({INTERNAL_REASON})"], data
+            HEALTH_FAILED, reasons + [f"controller unreachable: {INTERNAL_REASON}"], data
         )
     data["version"] = _version_token(version.get("version"))
 
@@ -405,7 +405,7 @@ def evaluate(
         try:
             client.healthcheck(provider)
         except (ControllerError, FailClosed):
-            reasons.append(f"provider healthcheck failed ({INTERNAL_REASON})")
+            reasons.append(f"provider healthcheck failed: {INTERNAL_REASON}")
             data["healthcheck"] = "failed"
             return HealthReport(HEALTH_FAILED, reasons, data)
         data["healthcheck"] = "ok"
@@ -414,7 +414,7 @@ def evaluate(
         summary = provider_summary(client)
     except (ControllerError, FailClosed):
         return HealthReport(
-            HEALTH_FAILED, reasons + [f"provider state unreadable ({INTERNAL_REASON})"], data
+            HEALTH_FAILED, reasons + [f"provider state unreadable: {INTERNAL_REASON}"], data
         )
 
     info = summary.get(provider)
@@ -549,7 +549,7 @@ def evaluate_with_deadline(
             )
         return HealthReport(
             HEALTH_FAILED,
-            reasons + [f"controller unreachable ({INTERNAL_REASON})"],
+            reasons + [f"controller unreachable: {INTERNAL_REASON}"],
             _health_data(mode, provider),
         )
     data = _health_data(mode, provider, version=_version_token(version.get("version")))
@@ -598,7 +598,7 @@ def evaluate_with_deadline(
             data["provider_error"] = provider_error
             return HealthReport(
                 HEALTH_FAILED,
-                reasons + [f"controller unreachable ({INTERNAL_REASON})"],
+                reasons + [f"controller unreachable: {INTERNAL_REASON}"],
                 data,
             )
         return None
