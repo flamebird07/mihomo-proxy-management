@@ -748,6 +748,24 @@ def test_audit_rejects_cursor_rule_gaps():
     with pytest.raises(config.RenderError, match="out-of-sample Cursor"):
         config.audit(broken, mode="tun")
 
+
+@pytest.mark.parametrize("inserted", [
+    "DOMAIN-SUFFIX,other.cursor.com,DIRECT",
+    "GEOSITE,google,REJECT",
+])
+def test_audit_rejects_shadowing_or_reject_rules(inserted):
+    document = yaml.safe_load(_render("tun"))
+    document["rules"].insert(1, inserted)
+    with pytest.raises(config.RenderError):
+        config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
+
+
+def test_audit_requires_fixed_match_exit():
+    document = yaml.safe_load(_render("tun"))
+    document["rules"][-1] = "MATCH,REJECT"
+    with pytest.raises(config.RenderError, match="MATCH rule must target PROXY"):
+        config.audit(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), mode="tun")
+
     document = yaml.safe_load(_render("tun"))
     document["rules"].insert(1, "GEOSITE,cn,REJECT")
     broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)

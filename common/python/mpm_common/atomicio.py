@@ -198,7 +198,7 @@ def open_parent_beneath(anchor: str, path: str) -> tuple[int, str]:
                 raise FailClosed("parent directory is missing") from exc
             except OSError as exc:
                 raise FailClosed(
-                    f"refusing an unsafe parent directory ({_errno_name(exc)})"
+                    f"refusing a symlinked or unsafe parent directory ({_errno_name(exc)})"
                 ) from exc
             os.close(descriptor)
             descriptor = child
@@ -301,6 +301,7 @@ def write_atomic_beneath(
     *,
     mode: int,
     validate: "Callable[[os.stat_result], None] | None" = None,
+    validate_parent: "Callable[[os.stat_result], None] | None" = None,
 ) -> None:
     """Atomically replace ``path`` below ``anchor`` (symlink/FIFO safe).
 
@@ -313,6 +314,8 @@ def write_atomic_beneath(
     data = normalize_text(content).encode("utf-8") if isinstance(content, str) else content
     descriptor, name = open_parent_beneath(anchor, path)
     try:
+        if validate_parent is not None:
+            validate_parent(os.fstat(descriptor))
         try:
             existing = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
         except FileNotFoundError:

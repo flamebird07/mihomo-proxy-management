@@ -194,8 +194,7 @@ class Launchd:
         result = self.executor.run(self.print_disabled_argv())
         if not result.ok:
             raise FailClosed(
-                "launchctl print-disabled failed: "
-                + HOST.text((result.stderr or result.stdout or "").strip())[:200]
+                "launchctl print-disabled failed (reason=internal)"
             )
         return parse_disabled((result.stdout or "") + (result.stderr or ""), label=self.label)
 
@@ -206,8 +205,7 @@ class Launchd:
         result = self.executor.run(self.bootstrap_argv())
         if not result.ok and not self.state().loaded:
             raise FailClosed(
-                "launchctl bootstrap failed: "
-                + HOST.text((result.stderr or result.stdout or "").strip())[:200]
+                "launchctl bootstrap failed (reason=internal)"
             )
 
     def bootout(self) -> None:
@@ -219,16 +217,14 @@ class Launchd:
             if _NOT_FOUND.search((result.stderr or "") + (result.stdout or "")):
                 return
             raise FailClosed(
-                "launchctl bootout failed: "
-                + HOST.text((result.stderr or result.stdout or "").strip())[:200]
+                "launchctl bootout failed (reason=internal)"
             )
 
     def kickstart(self) -> None:
         result = self.executor.run(self.kickstart_argv())
         if not result.ok:
             raise FailClosed(
-                "launchctl kickstart failed: "
-                + HOST.text((result.stderr or result.stdout or "").strip())[:200]
+                "launchctl kickstart failed (reason=internal)"
             )
 
     def enable(self) -> None:
@@ -236,8 +232,7 @@ class Launchd:
         result = self.executor.run(self.enable_argv())
         if not result.ok:
             raise FailClosed(
-                "launchctl enable failed: "
-                + HOST.text((result.stderr or result.stdout or "").strip())[:200]
+                "launchctl enable failed (reason=internal)"
             )
 
     def disable(self) -> None:
@@ -250,8 +245,7 @@ class Launchd:
         result = self.executor.run(self.disable_argv())
         if not result.ok:
             raise FailClosed(
-                "launchctl disable failed: "
-                + HOST.text((result.stderr or result.stdout or "").strip())[:200]
+                "launchctl disable failed (reason=internal)"
             )
 
     def wait_running(self, *, attempts: int | None = None) -> bool:

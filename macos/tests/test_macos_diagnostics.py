@@ -354,6 +354,19 @@ def _iso(ts: int) -> str:
     )
 
 
+def test_probe_timestamp_keeps_fractional_future_and_latest_endpoint_result():
+    endpoint = "https://probe.example/"
+    assert diagnostics._probe_stamp(
+        [{"time": "1970-01-01T00:16:40.500Z", "delay": 5, "url": endpoint}],
+        now=1000.0, endpoint=endpoint,
+    ) is None
+    assert diagnostics._probe_stamp([
+        {"time": "1970-01-01T00:16:39Z", "delay": 5, "url": endpoint},
+        {"time": "1970-01-01T00:16:39.500Z", "delay": 0, "url": endpoint},
+        {"time": "1970-01-01T00:16:39.750Z", "delay": 5, "url": "https://other/"},
+    ], now=1000.0, endpoint=endpoint) is None
+
+
 def test_future_probe_is_not_liveness_evidence(tmp_path):
     """A probe after ``now`` is skew/forgery, not 0-second evidence (P1-4)."""
     ctx = _setup(tmp_path, controller=_NowController(probe_time=STAMP + 600))
@@ -370,7 +383,8 @@ def test_failed_probe_is_not_liveness_evidence(tmp_path):
 
     class _Failed(_NowController):
         def _history(self):
-            return [{"time": _iso(STAMP - 30), "delay": 0}]
+            return [{"time": _iso(STAMP - 30), "delay": 0,
+                     "url": "https://www.gstatic.com/generate_204"}]
 
     ctx = _setup(tmp_path, controller=_Failed(probe_time=STAMP - 30))
     document = _collect(ctx)
@@ -387,7 +401,8 @@ def test_other_member_probe_is_not_group_evidence(tmp_path):
         def proxies(self, **_kwargs):
             payload = super().proxies()
             payload["proxies"]["AUTO-FOREIGN"]["history"] = [
-                {"time": _iso(STAMP - 30), "delay": 0}
+                {"time": _iso(STAMP - 30), "delay": 0,
+                 "url": "https://www.gstatic.com/generate_204"}
             ]
             return payload
 
@@ -412,7 +427,7 @@ def test_snapshot_writer_rejects_an_unsafe_directory(tmp_path):
     # follow it into the link target.
     shutil.rmtree(ctx.layout.diagnostics_dir)
     os.symlink(str(tmp_path), ctx.layout.diagnostics_dir)
-    with pytest.raises(FailClosed, match="symlinked diagnostics directory"):
+    with pytest.raises(FailClosed, match="symlinked or unsafe parent directory"):
         diagnostics.write_snapshot(ctx.layout, _collect(ctx), require_root_owner=False)
 
 

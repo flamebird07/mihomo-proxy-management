@@ -310,13 +310,22 @@ def project_report(report: lifecycle.Report) -> dict:
     raw = report.to_dict()
     status = report.status if report.status in REPORT_STATUSES else "FAILED"
     data = raw.get("data")
+    data = dict(data) if isinstance(data, dict) else {}
+    # Controller version is a public field with a strict numeric whitelist;
+    # never forward an arbitrary response string through JSON.
+    if "version" in data:
+        import re
+        value = data.get("version")
+        data["version"] = value if isinstance(value, str) and re.fullmatch(
+            r"(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})", value
+        ) else None
     return {
         "schema_version": raw.get("schema_version"),
         "command": sanitize(str(raw.get("command") or "")),
         "status": status,
         "messages": _projected_strings(raw.get("messages")),
         "warnings": _projected_strings(raw.get("warnings")),
-        "data": data if isinstance(data, dict) else {},
+        "data": data,
     }
 
 

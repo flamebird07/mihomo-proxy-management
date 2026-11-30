@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
 import sys
 import time
@@ -840,22 +841,29 @@ def _ensure_provider(ctx: Context, secrets: Secrets) -> list[str]:
     return names
 
 
-def _default_validator(ctx: Context) -> Callable[[str], None]:
+def _default_validator(ctx: Context, binary: str | None = None) -> Callable[[str], None]:
     def validate(text: str) -> None:
         # The same absolute path the plist hands the runner: only the installed
         # binary qualifies, so ``mihomo -t`` can never run a different file
         # than the start.
-        binary = context_mod.resolve_runtime_binary(ctx.layout)
-        if not binary:
+        selected = binary or context_mod.resolve_runtime_binary(ctx.layout)
+        if not selected:
             raise FailClosed(preflight_mod.MIHOMO_MISSING_REASON)
         # Fail closed *before* mihomo runs: a missing geo database makes mihomo
         # fetch it from GitHub, which hangs an offline install.
         config_mod.ensure_geodata(text, ctx.layout.mihomo_home)
         with secure_tempdir(ctx.layout.staging_dir, "validate") as staging:
+            pinned = os.path.join(staging, "mihomo")
+            shutil.copyfile(selected, pinned)
+            os.chmod(pinned, 0o700)
             candidate = os.path.join(staging, "config.yaml")
             write_atomic(candidate, text, mode=0o600, mkdir=False)
+            if ctx.kernel_checker is not None:
+                ctx.kernel_checker(pinned)
+            else:
+                config_mod.require_kernel_capability(pinned, ctx.executor)
             config_mod.validate(
-                binary, candidate, ctx.layout.mihomo_home, ctx.executor, check_kernel=False
+                pinned, candidate, ctx.layout.mihomo_home, ctx.executor, check_kernel=False
             )
 
     return validate
@@ -924,7 +932,7 @@ def configure(
         valid_nodes=os.path.isfile(layout.valid_provider_file),
     )
 
-    validator = ctx.validator or _default_validator(ctx)
+    validator = ctx.validator or _default_validator(ctx, binary)
     validator(rendered)
 
     if is_noop(layout.config, rendered, mode=0o600):
@@ -2142,7 +2150,7 @@ def _start_mixed(
             # must roll back immediately, not after a slow health gate.
             health_guard()
         secrets = ctx.secrets()
-        report.data["version"] = _readiness(ctx, secrets)
+        report.data["version"] = diagnostics_mod._safe_version(_readiness(ctx, secrets))
         verdict = _health_check(ctx, secrets, mode="mixed")
         report.data["health"] = verdict.to_dict()
         if not verdict.ok:
@@ -2312,7 +2320,7 @@ def start(
 
         secrets = ctx.secrets()
         version = _readiness(ctx, secrets)
-        report.data["version"] = version
+        report.data["version"] = diagnostics_mod._safe_version(version)
 
         verdict = _health_check(ctx, secrets, mode="tun")
         report.data["health"] = verdict.to_dict()
@@ -2917,6 +2925,18 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
             except Exception as exc:  # noqa: BLE001 - reported, uninstall continues
                 shutdown_failures.append(f"{label} {action}")
                 report.warn(f"{label} {action} failed: " + _failure_reason(exc))
+        # A successful command is not proof that launchd released the loaded
+        # snapshot (or its cached ProgramArguments). Read the live registry
+        # back before considering the plist removable.
+        try:
+            if job.wait_stopped() and not job.state().loaded:
+                pass
+            else:
+                shutdown_failures.append(f"{label} unload (unconfirmed)")
+                report.warn(f"{label} unload was not confirmed")
+        except Exception as exc:  # noqa: BLE001
+            shutdown_failures.append(f"{label} unload readback")
+            report.warn(f"{label} unload readback failed: " + _failure_reason(exc))
         # The disable override is read back exactly like the core job: a
         # disable that silently did not stick would let the job return at the
         # next login, so an unconfirmed override is a shutdown failure.
@@ -2974,17 +2994,16 @@ def uninstall(ctx: Context, *, purge: bool = False, quiet: bool = False) -> Repo
         discard(layout.libexec)
         discard(layout.share)
     else:
-        discard(layout.snapshot_plist)
-        discard(layout.diagnostics_snapshot)
         report.warn(
-            "degraded uninstall kept the job plists and program files so it can be "
-            "retried; the diagnostics snapshot and its plist were removed to block "
-            "reads and re-publishing"
+            "degraded uninstall kept job plists, programs, snapshot and state so "
+            "shutdown can be retried safely"
         )
-    if purge:
+    if purge and not shutdown_failures:
         discard(layout.support)
         discard(layout.run_dir)
         report.add("purge: configuration, provider, logs and state removed")
+    elif purge:
+        report.add("purge deferred: shutdown was not confirmed; retry assets retained")
     else:
         report.add("kept config, provider, logs and state (use --purge to remove them)")
 

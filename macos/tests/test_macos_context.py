@@ -161,6 +161,12 @@ def _add_geodata(directory: Path) -> None:
         (directory / name).write_bytes(b"geo-" + name.encode())
 
 
+def _assert_pinned_validation(ctx):
+    validate = next((call for call in ctx.executor.calls if "-t" in call.argv), None)
+    assert validate is not None
+    assert validate.argv[0] != ctx.layout.binary
+
+
 def test_configure_validates_the_installed_binary_not_the_override(tmp_path):
     ctx = make_context(tmp_path, validator=None)
     prepare_install(ctx)
@@ -172,7 +178,7 @@ def test_configure_validates_the_installed_binary_not_the_override(tmp_path):
     ctx.executor.calls.clear()
 
     assert lifecycle.configure(ctx, quiet=True).status in ("CHANGED", "UNCHANGED")
-    assert ctx.executor.find(ctx.layout.binary, "-t") is not None
+    _assert_pinned_validation(ctx)
     assert ctx.executor.find(str(other), "-t") is None
 
 
@@ -322,7 +328,7 @@ def test_first_install_from_path_only_succeeds_and_uses_the_installed_file(tmp_p
     assert ctx.facts.commands["mihomo"] == ctx.layout.binary
     assert preflight.evaluate(ctx.facts).supported is True
     # config verification ran against the installed file, never the PATH source
-    assert ctx.executor.find(ctx.layout.binary, "-t") is not None
+    _assert_pinned_validation(ctx)
     assert ctx.executor.find(str(source), "-t") is None
     _assert_plists_use_the_installed_binary(ctx, source)
 
@@ -345,7 +351,7 @@ def test_first_install_from_path_only_starts_the_installed_file(tmp_path):
     assert harness.running is True
     assert harness.disabled is True, "the core must not come back at the next boot"
     assert ctx.facts.commands["mihomo"] == ctx.layout.binary
-    assert ctx.executor.find(ctx.layout.binary, "-t") is not None
+    _assert_pinned_validation(ctx)
     assert ctx.executor.find(str(source), "-t") is None
     _assert_plists_use_the_installed_binary(ctx, source)
 
@@ -548,5 +554,5 @@ def test_install_repairs_a_missing_binary_from_the_override(tmp_path):
     assert Path(ctx.layout.binary).read_bytes() == b"replacement-payload"
     # re-registered as the installed path, verified against it, never the source
     assert ctx.facts.commands["mihomo"] == ctx.layout.binary
-    assert ctx.executor.find(ctx.layout.binary, "-t") is not None
+    _assert_pinned_validation(ctx)
     assert ctx.executor.find(str(other), "-t") is None

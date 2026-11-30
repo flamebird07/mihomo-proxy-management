@@ -29,6 +29,8 @@ import os
 import signal
 import subprocess
 import sys
+import shutil
+import tempfile
 from typing import Callable, Sequence
 
 from mpm_common.errors import FailClosed
@@ -170,6 +172,14 @@ def run(
         # already run at install time, so a binary swapped in after install (or
         # a downgraded running kernel) cannot be launched just because launchd
         # restarted the job.
+        # Pin the bytes that are gated and later executed.  Keeping this copy
+        # inside a private directory closes the path-replacement window
+        # between -v and spawn (including atomic installer replacements).
+        pinned_dir = tempfile.mkdtemp(prefix="mpm-kernel-")
+        pinned_binary = os.path.join(pinned_dir, "mihomo")
+        shutil.copyfile(binary, pinned_binary)
+        os.chmod(pinned_binary, 0o700)
+        binary = pinned_binary
         check = kernel_checker
         if check is None:
             from .config import require_kernel_capability
@@ -217,6 +227,8 @@ def run(
         # SuccessfulExit=false restart policy working.
         return exit_code_for(int(returncode))
     finally:
+        if "pinned_dir" in locals():
+            shutil.rmtree(pinned_dir, ignore_errors=True)
         lock.release()
 
 

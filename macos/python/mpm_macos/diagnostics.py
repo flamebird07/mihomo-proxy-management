@@ -378,7 +378,7 @@ def _strict_bool(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-def _probe_stamp(value: Any, *, now: int) -> int | None:
+def _probe_stamp(value: Any, *, now: float, endpoint: str | None = None) -> float | None:
     """Newest *successful, non-future* probe time in a history list (epoch s).
 
     Only a history entry with a positive ``delay`` is a real measurement: a
@@ -387,12 +387,12 @@ def _probe_stamp(value: Any, *, now: int) -> int | None:
     """
     if not isinstance(value, list):
         return None
-    newest: int | None = None
+    newest: float | None = None
+    newest_result: float | None = None
     for entry in value:
         if not isinstance(entry, dict):
             continue
-        delay = entry.get("delay")
-        if isinstance(delay, bool) or not isinstance(delay, int) or delay <= 0:
+        if endpoint is not None and entry.get("url") != endpoint:
             continue
         raw = entry.get("time")
         if not isinstance(raw, str):
@@ -401,26 +401,29 @@ def _probe_stamp(value: Any, *, now: int) -> int | None:
             moment = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             continue
-        stamp = int(moment.timestamp())
+        stamp = moment.timestamp()
         if stamp > now:
             continue
-        newest = stamp if newest is None else max(newest, stamp)
-    return newest
+        if newest is None or stamp > newest:
+            newest = stamp
+            delay = entry.get("delay")
+            newest_result = stamp if isinstance(delay, int) and not isinstance(delay, bool) and delay > 0 else None
+    return newest_result
 
 
-def _row_probe_stamp(item: dict[str, Any], *, now: int) -> int | None:
+def _row_probe_stamp(item: dict[str, Any], *, now: float, endpoint: str | None = None) -> float | None:
     """Newest successful, non-future probe published on an entry (all urls)."""
-    stamps = [_probe_stamp(item.get("history"), now=now)]
+    stamps = [_probe_stamp(item.get("history"), now=now, endpoint=endpoint)]
     extra = item.get("extra")
     if isinstance(extra, dict):
         for option in extra.values():
             if isinstance(option, dict):
-                stamps.append(_probe_stamp(option.get("history"), now=now))
+                stamps.append(_probe_stamp(option.get("history"), now=now, endpoint=endpoint))
     found = [stamp for stamp in stamps if stamp is not None]
     return max(found) if found else None
 
 
-def _group_evidence(item: dict[str, Any], *, now: int) -> int | None:
+def _group_evidence(item: dict[str, Any], *, now: float, endpoint: str | None = None) -> float | None:
     """The group's *own* newest successful, non-future probe.
 
     A group can only be evidenced by the probe of the member/endpoint it is
@@ -428,7 +431,7 @@ def _group_evidence(item: dict[str, Any], *, now: int) -> int | None:
     member look alive whenever any *other* member had probed recently - the
     exact false-OK the verdict must never produce.
     """
-    return _row_probe_stamp(item, now=now)
+    return _row_probe_stamp(item, now=now, endpoint=endpoint)
 
 
 def _filtered_members(names: list[str], pattern: str) -> list[str]:
@@ -468,11 +471,11 @@ def _group_rows(
             selected = item.get("now")
             if isinstance(selected, str) and selected in members:
                 row["now"] = f"member-{members.index(selected) + 1}"
-            stamp = _group_evidence(item, now=now)
+            stamp = _group_evidence(item, now=now, endpoint=spec.get("url"))
             if stamp is not None and stamp <= now:
                 # A future stamp is not current evidence; ``_probe_stamp``
                 # already drops it, and the age is never clamped to 0.
-                row["probed_age"] = now - stamp
+                row["probed_age"] = int(now - stamp)
             # ``alive`` must be a real JSON boolean *and* be backed by a recent
             # probe.  A string "false", a bare 1, or an alive flag with no
             # history is not evidence and is published as unknown, which
@@ -521,11 +524,8 @@ def write_snapshot(layout: Layout, document: dict[str, Any], *, require_root_own
     validate_document(document)
     anchor = layout.root
     directory = layout.diagnostics_dir
-    if os.path.lexists(directory):
-        _check_directory(directory, require_root_owner=require_root_owner)
-    else:
+    if not os.path.lexists(directory):
         ensure_dir_beneath(anchor, directory, 0o755)
-        _check_directory(directory, require_root_owner=require_root_owner)
     payload = json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     size = len(payload.encode("utf-8"))
     if size > SNAPSHOT_MAX_BYTES:
@@ -539,12 +539,19 @@ def write_snapshot(layout: Layout, document: dict[str, Any], *, require_root_own
     def _validate(info: os.stat_result) -> None:
         _check_snapshot_stat(info, expected_uid=expected_uid)
 
+    def _validate_parent(info: os.stat_result) -> None:
+        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o022:
+            raise FailClosed("diagnostics directory is writable by group/other or is unsafe")
+        if require_root_owner and (info.st_uid != SNAPSHOT_UID or info.st_gid != SNAPSHOT_UID):
+            raise FailClosed("diagnostics directory has an unexpected owner")
+
     write_atomic_beneath(
         anchor,
         layout.diagnostics_snapshot,
         payload,
         mode=SNAPSHOT_MODE,
         validate=_validate,
+        validate_parent=_validate_parent,
     )
     return payload
 

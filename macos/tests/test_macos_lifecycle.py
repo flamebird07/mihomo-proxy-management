@@ -249,7 +249,7 @@ def test_install_puts_geodata_in_the_mihomo_home_directory(tmp_path):
     if os.name != "nt":
         assert_posix_mode(os.path.join(ctx.layout.mihomo_home, "GeoIP.dat"), 0o644)
 
-    call = ctx.executor.find(ctx.layout.binary, "-t")
+    call = next((item for item in ctx.executor.calls if "-t" in item.argv), None)
     assert call is not None, "install must validate the rendered config"
     assert call.argv[call.argv.index("-d") + 1] == ctx.layout.mihomo_home
 
@@ -294,7 +294,7 @@ def test_provider_path_plist_and_geodata_share_the_mihomo_home(tmp_path):
     assert plist_home == ctx.layout.to_target_path(ctx.layout.mihomo_home)
     assert plist_home != ctx.layout.to_target_path(ctx.layout.state_dir)
 
-    call = ctx.executor.find(ctx.layout.binary, "-t")
+    call = next((item for item in ctx.executor.calls if "-t" in item.argv), None)
     assert call is not None, "install must validate the rendered config"
     validate_home = call.argv[call.argv.index("-d") + 1]
     assert validate_home == ctx.layout.mihomo_home
@@ -720,7 +720,7 @@ def test_uninstall_disables_a_job_even_when_bootout_fails(tmp_path):
     assert any("uninstall incomplete" in warning for warning in report.warnings)
 
 
-def test_uninstall_keeps_retry_assets_but_blocks_snapshot_on_failure(tmp_path, monkeypatch):
+def test_uninstall_keeps_retry_assets_and_snapshot_on_failure(tmp_path, monkeypatch):
     """A stop that cannot be confirmed is a DEGRADED teardown, never file loss.
 
     The complete retry assets (every job plist *and* the programs they launch)
@@ -746,9 +746,9 @@ def test_uninstall_keeps_retry_assets_but_blocks_snapshot_on_failure(tmp_path, m
     assert os.path.exists(ctx.layout.plist), "the core plist is the retry asset"
     assert os.path.exists(ctx.layout.cli_entry), "the program is part of the retry assets"
     assert os.path.exists(ctx.layout.libexec)
-    # Snapshot blocked on both sides: not readable, not re-publishable.
-    assert not os.path.exists(ctx.layout.diagnostics_snapshot)
-    assert not os.path.exists(ctx.layout.snapshot_plist)
+    # Keep the loaded-job definition and state until launchd confirms unload.
+    assert os.path.exists(ctx.layout.diagnostics_snapshot)
+    assert os.path.exists(ctx.layout.snapshot_plist)
 
 
 def test_uninstall_reads_back_each_sub_job_disable(tmp_path, monkeypatch):

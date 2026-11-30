@@ -151,7 +151,7 @@ class FakeController:
         stamp = datetime.datetime.fromtimestamp(
             moment, datetime.timezone.utc
         ).isoformat().replace("+00:00", "Z")
-        return [{"time": stamp, "delay": 10}]
+        return [{"time": stamp, "delay": 10, "url": "https://www.gstatic.com/generate_204"}]
 
     def version(self, *, timeout: float | None = None) -> dict:
         if not self._reachable:
@@ -184,7 +184,14 @@ class FakeController:
             for index in range(self._node_count)
         }
         for name, alive in self.group_alive.items():
-            proxies[name] = {"alive": alive, "type": "Fallback", "history": history}
+            group_url = (
+                "https://chatgpt.com/cdn-cgi/trace" if name == "GPT"
+                else "https://www.gstatic.com/generate_204"
+            )
+            proxies[name] = {
+                "alive": alive, "type": "Fallback",
+                "history": [{**entry, "url": group_url} for entry in history],
+            }
         return {"proxies": proxies}
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+from pathlib import Path
 
 import pytest
 
@@ -209,7 +210,7 @@ def test_kernel_gate_refuses_before_spawn(tmp_path):
     spawned: list = []
 
     def refuse(path):
-        assert path == str(tmp_path / "mihomo"), "the gate must see the spawned binary"
+        assert os.path.isfile(path), "the gate must see the pinned executable copy"
         raise FailClosed("mihomo 1.19.0 lacks the required REJECT capability")
 
     code = runner.run(
@@ -244,5 +245,27 @@ def test_kernel_gate_passes_runs_the_binary(tmp_path):
         kernel_checker=ok,
     )
     assert code == 0
-    assert seen == [str(tmp_path / "mihomo")]
+    assert seen == [spawned[0][0][0]]
+    assert seen[0] != str(tmp_path / "mihomo")
     assert len(spawned) == 1
+
+
+def test_kernel_gate_path_swap_cannot_change_spawned_binary(tmp_path):
+    source = _binary(tmp_path)
+    original = source.read_bytes()
+    spawned = []
+
+    def replace_after_gate(path):
+        assert Path(path).read_bytes() == original
+        source.write_bytes(b"replacement after gate")
+
+    code = runner.run(
+        binary=str(source), state_dir=str(tmp_path / "state"),
+        core_lock=str(tmp_path / "run" / "core.lock"),
+        popen=lambda argv, **kw: spawned.append((argv, Path(argv[0]).read_bytes())) or FakePopen(0),
+        install_signal_handlers=False, flock=FakeFlock(), skip_conflict_check=True,
+        kernel_checker=replace_after_gate,
+    )
+    assert code == 0
+    assert len(spawned) == 1 and spawned[0][1] == original
+    assert spawned[0][0][0] != str(source)

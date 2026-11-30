@@ -751,6 +751,8 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
             require(not options, f"rules[{index}] has unexpected options")
         target = _rule_target(parts)
         require(target in targets, f"rules[{index}] targets an unknown proxy '{target}'")
+        if head == "MATCH":
+            require(target == "PROXY", "the final MATCH rule must target PROXY")
         value = parts[1].lower() if len(parts) > 1 else ""
         if head == "GEOSITE":
             require(
@@ -780,6 +782,10 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
                 value in EXACT_DOMAINS,
                 f"rules[{index}] exact DOMAIN is outside the measured allowlist ({value})",
             )
+        elif head == "DOMAIN-SUFFIX":
+            if any(value == domain or value.endswith("." + domain) or domain.endswith("." + value)
+                   for domain in _cursor_suffix_domains()):
+                require(target == "CURSOR", f"rules[{index}] overlapping Cursor suffix must target CURSOR")
         elif head.startswith("IP-CIDR"):
             try:
                 network = ipaddress.ip_network(value, strict=False)
@@ -800,6 +806,7 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
                 target != FAIL_CLOSED_MEMBER,
                 f"rules[{index}] IP-CIDR must not target the fail-closed member",
             )
+        require(target != FAIL_CLOSED_MEMBER, f"rules[{index}] may not target REJECT")
 
     require(
         sorted(geoip_tags) == ["cn", "private"],
@@ -1368,6 +1375,7 @@ def group_specs(text: str) -> list[dict[str, Any]]:
             {
                 "name": group["name"],
                 "type": str(group.get("type", "")),
+                "url": group.get("url") if isinstance(group.get("url"), str) else None,
                 "filter": effective_filter,
                 "proxies": [str(item) for item in group.get("proxies") or []],
                 "uses_provider": any(item in declared_providers for item in uses),
