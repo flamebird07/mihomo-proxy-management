@@ -153,6 +153,32 @@ python -m unittest discover -s tests -p test_*.py
 
 ---
 
+## Windows 自定义站点直连出口（可选） / Windows custom site egress
+
+`scripts/configure-windows-site-egress.py` 是**离线候选生成器**：读取现有 Mihomo
+配置，新建一个候选文件（只生成新文件，不改动原配置，不触碰运行中的 Mihomo），
+把指定站点路由到一个绑定物理网卡的 `type: direct` 节点。该节点是**物理网卡直连**，
+不经过任何代理。
+
+```powershell
+python scripts/configure-windows-site-egress.py `
+  --input C:\mihomo\config.yaml `
+  --output C:\mihomo\candidates\site-egress.yaml `
+  --interface-name "Ethernet" `
+  --domain site-one.example.invalid `
+  --domain site-two.example.invalid
+```
+
+`--pin-default-interface` 是**实例级**设置：显式指定时才会把顶层 `interface-name`
+设为 `--interface-name`；仅适用于已通过隔离验证、证实确实需要全局绑定网卡的部署。
+缺省时保留既有顶层配置语义；若顶层已存在不同的 `interface-name`，生成器会拒绝输出，
+不会覆盖其他出站配置；同值则幂等。
+
+上线路径：用**实际物理网卡名**替换示例中的中立名称；候选配置先 `mihomo -t` 校验，
+再按域逐个测 HTTPS，全部通过后才发布。示例域名均为 `example.invalid` 占位。
+
+---
+
 ## 快速开始 / Quick Start
 
 ```powershell
