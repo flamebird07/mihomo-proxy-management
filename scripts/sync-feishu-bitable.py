@@ -4217,14 +4217,34 @@ def main(argv: list[str] | None = None) -> int:
             url = (sources_env.get(f"SUBSCRIPTION_URL_{index}") or "").strip()
             ua = (sources_env.get(f"SUBSCRIPTION_UA_{index}") or "").strip() or convert_sub.DEFAULT_USER_AGENT
             result = collect_source(index, url, ua, args.fetch_timeout, args.fetch_proxy, log)
-            # --- last-known-good cache (source 2/3, same level as source 1) ---
+            # --- chain-B table fallback, then last-known-good cache (2/3) ---
             if index in (2, 3):
                 if result.result == "成功":
                     write_source_cache(index, result.nodes, log,
                                        cache_dir=args.source_cache_dir,
                                        guard_tokens=_guard_tokens_for(url))
-                elif result.result == "失败" and result.error != "url_missing":
-                    apply_source_cache(result, cache_read_paths[index], log)
+                else:
+                    # No subscription URL on this host (Mac) or a failed fetch:
+                    # the nodes Windows captured are already in the shared
+                    # 「节点测速总表」.  Read them by 来源 (stable across hosts)
+                    # before touching the local cache, then run the normal
+                    # build_pool -> local speed test -> 表2/3 path.
+                    table_nodes = (load_pipeline_source_nodes(
+                        client, log, source_name=SOURCE_NAMES[index])
+                        if client is not None else [])
+                    if table_nodes:
+                        log.info(
+                            f"source#{index} nodes_from_pipeline nodes={len(table_nodes)} "
+                            f"original={result.error or 'fetch_failed'}"
+                        )
+                        result.nodes = table_nodes
+                        result.result = "总表"
+                        result.error = ""
+                        write_source_cache(index, table_nodes, log,
+                                           cache_dir=args.source_cache_dir,
+                                           guard_tokens=())
+                    elif result.result == "失败" and result.error != "url_missing":
+                        apply_source_cache(result, cache_read_paths[index], log)
             elif index == 4:
                 # 西瓜加速 has no subscription URL: its live node list is the
                 # provider pipeline's 「节点测速总表」 (app extraction).  表2 is
