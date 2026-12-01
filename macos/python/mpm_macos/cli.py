@@ -206,7 +206,9 @@ def _dispatch(ctx: lifecycle.Context, args: argparse.Namespace) -> lifecycle.Rep
     if command == "configure":
         return lifecycle.configure(ctx, quiet=args.quiet, mode=getattr(args, "mode", None))
     if command == "start":
-        return lifecycle.start(ctx, quiet=args.quiet, mode=getattr(args, "mode", None))
+        return lifecycle.start(
+            ctx, quiet=args.quiet, mode=getattr(args, "mode", None), re_pin_gpt=True
+        )
     if command == "stop":
         return lifecycle.stop(ctx, quiet=args.quiet)
     if command == "restart":

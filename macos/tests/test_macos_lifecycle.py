@@ -380,6 +380,50 @@ def test_start_tun_success_never_touches_networksetup(tmp_path):
     assert state.tun_ok is True
 
 
+def test_start_repins_gpt_only_when_asked(tmp_path, monkeypatch):
+    """A load resets GPT to AUTO-FOREIGN; only the CLI paths ask for the pick."""
+    ctx, _harness, _network = _installed(tmp_path)
+    calls: list[object] = []
+    monkeypatch.setattr(lifecycle, "_ensure_gpt_allocation",
+                        lambda inner, report: calls.append(inner))
+
+    ctx.tun_observer = _tun_sequence(NO_TUN, WITH_TUN)
+    lifecycle.start(ctx, quiet=True)
+    assert calls == [], "boot/mpm-switch keeps its own pick in boot_switch"
+
+    ctx.tun_observer = _tun_sequence(NO_TUN, WITH_TUN)
+    lifecycle.start(ctx, quiet=True, re_pin_gpt=True)
+    assert calls == [ctx]
+
+
+def test_start_repins_gpt_for_an_already_running_core(tmp_path, monkeypatch):
+    ctx, _harness, _network = _installed(tmp_path)
+    ctx.tun_observer = _tun_sequence(NO_TUN, WITH_TUN)
+    lifecycle.start(ctx, quiet=True)
+    calls: list[object] = []
+    monkeypatch.setattr(lifecycle, "_ensure_gpt_allocation",
+                        lambda inner, report: calls.append(inner))
+
+    report = lifecycle.start(ctx, quiet=True, re_pin_gpt=True)
+
+    assert report.status == "UNCHANGED"
+    assert calls == [ctx]
+
+
+def test_restart_repins_gpt_after_the_new_core_is_up(tmp_path, monkeypatch):
+    ctx, _harness, _network = _installed(tmp_path)
+    ctx.tun_observer = _tun_sequence(NO_TUN, WITH_TUN, NO_TUN, WITH_TUN)
+    lifecycle.start(ctx, quiet=True)
+    calls: list[object] = []
+    monkeypatch.setattr(lifecycle, "_ensure_gpt_allocation",
+                        lambda inner, report: calls.append(inner))
+
+    report = lifecycle.restart(ctx, quiet=True)
+
+    assert report.status == "OK"
+    assert calls == [ctx]
+
+
 def test_start_is_idempotent_when_already_running(tmp_path):
     ctx, _harness, _network = _installed(tmp_path)
     ctx.tun_observer = _tun_sequence(NO_TUN, WITH_TUN)

@@ -1669,7 +1669,7 @@ def install(ctx: Context, *, quiet: bool = False, skip_start: bool = False) -> R
         report.add("install complete; service not started (--no-start)")
         return report
 
-    start_report = start(ctx, quiet=True)
+    start_report = start(ctx, quiet=True, re_pin_gpt=True)
     report.status = start_report.status
     report.data["start"] = start_report.status
     report.messages.extend(start_report.messages)
@@ -2192,12 +2192,38 @@ def _start_mixed(
     return report
 
 
+def _ensure_gpt_allocation(ctx: Context, report: Report) -> None:
+    """Re-pin GPT right after a core (re)load; best effort, never fatal.
+
+    Every load recreates the proxy groups, so the ``GPT`` selector comes back
+    on its first member (``AUTO-FOREIGN``) - a url-test that picks the fastest
+    node, often Hong Kong, which OpenAI blocks.  Re-running the verified pick
+    keeps "core (re)started" and "GPT has a working exit" the same event.
+    """
+    if not os.path.isfile(ctx.layout.valid_provider_file):
+        # No measured pool yet: GPT is the regional fallback, nothing to switch.
+        return
+    try:
+        selected = node_pipeline_mod.ensure_gpt_exit(ctx.layout, say=report.add)
+    except Exception as exc:  # noqa: BLE001 - the core is healthy; only GPT is affected
+        report.warn("GPT exit selection failed: " + sanitize(str(exc))[:200])
+        return
+    if selected:
+        report.add("GPT exit verified: " + str(selected))
+    else:
+        report.warn(
+            "GPT exit could not be verified; GPT keeps its current member "
+            "(the next node-pipeline tick retries)"
+        )
+
+
 def start(
     ctx: Context,
     *,
     quiet: bool = False,
     mode: str | None = None,
     health_guard: Callable[[], None] | None = None,
+    re_pin_gpt: bool = False,
 ) -> Report:
     """Start the core.  TUN by default; mixed only when explicitly requested.
 
@@ -2205,6 +2231,10 @@ def start(
     the controller readiness/health gate.  ``mpm-switch`` uses it to abort a
     start whose external VPN came back, so the rollback does not wait for a
     slow provider healthcheck first.
+
+    ``re_pin_gpt`` makes a start (fresh or already-running) end with the
+    verified GPT pick.  The boot/mpm-switch flow keeps its own pick in
+    ``boot.boot_switch``, so only the direct CLI paths ask for it here.
     """
     report = Report(command="start")
     layout = ctx.layout
@@ -2287,6 +2317,8 @@ def start(
             report.warn("; ".join(state.reasons) or "degraded mode recorded")
         if not quiet:
             report.add("core already running; no second instance started")
+        if re_pin_gpt:
+            _ensure_gpt_allocation(ctx, report)
         return report
 
     # An unfinished proxy transaction (from an older mixed session) is
@@ -2299,7 +2331,10 @@ def start(
         configure(ctx, quiet=True, mode=target_mode)
 
     if target_mode == "mixed":
-        return _start_mixed(ctx, report, quiet=quiet, health_guard=health_guard)
+        mixed = _start_mixed(ctx, report, quiet=quiet, health_guard=health_guard)
+        if re_pin_gpt and mixed.status != "FAILED":
+            _ensure_gpt_allocation(ctx, mixed)
+        return mixed
 
     before = ctx.tun()
     after = before
@@ -2374,6 +2409,8 @@ def start(
     if not quiet:
         report.add(f"active in TUN mode, controller ready (mihomo {report.data.get('version') or 'unknown'})")
         report.add("LaunchDaemon disabled: the next boot starts with Nextin, not mihomo")
+    if re_pin_gpt:
+        _ensure_gpt_allocation(ctx, report)
     return report
 
 
@@ -2444,7 +2481,7 @@ def restart(ctx: Context, *, quiet: bool = False) -> Report:
         report.warn("stop did not confirm a stopped and disabled core; not restarting")
         report.warnings.extend(stopped.warnings)
         return report
-    started = start(ctx, quiet=True)
+    started = start(ctx, quiet=True, re_pin_gpt=True)
     report.status = started.status
     report.data.update(started.data)
     report.warnings.extend(started.warnings)
