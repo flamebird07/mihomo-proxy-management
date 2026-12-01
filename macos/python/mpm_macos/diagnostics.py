@@ -71,6 +71,10 @@ SNAPSHOT_GROUPS: tuple[str, ...] = (
     "CURSOR",
     "CURSOR-AGENTN",
     "CURSOR-API5",
+    "CURSOR-WEB",
+    "CURSOR-WEB-US",
+    "CURSOR-WEB-JP",
+    "CURSOR-WEB-OTHER",
     "CODEBUDDY",
     "CODEBUDDY-HK",
     "CODEBUDDY-TW",
@@ -95,7 +99,9 @@ PROVIDER_NAMES: tuple[str, ...] = (
     "node-valid",
     "subscription",
     "source1-local",
+    config_mod.CURSOR_AGENTN_VALID_PROVIDER,
     *config_mod.cursor_provider_names(),
+    *config_mod.cursor_web_provider_names(),
 )
 
 GROUP_TYPES = frozenset(
@@ -356,6 +362,8 @@ def collect_snapshot(ctx: Any, *, now: float | None = None) -> dict[str, Any]:
 
 def _safe_version(value: Any) -> str | None:
     text = str(value or "").strip()
+    if text.startswith("v"):
+        text = text[1:]
     return text if _VERSION_RE.fullmatch(text) else None
 
 

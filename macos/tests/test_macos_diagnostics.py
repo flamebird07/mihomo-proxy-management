@@ -940,6 +940,40 @@ def test_snapshot_job_init_failure_hides_the_body(capsys):
         assert canary not in text
 
 
+def test_snapshot_whitelist_covers_cursor_web_but_stays_closed(tmp_path):
+    for name in (
+        config_mod.CURSOR_WEB_GROUP,
+        "CURSOR-WEB-US",
+        "CURSOR-WEB-JP",
+        "CURSOR-WEB-OTHER",
+    ):
+        assert name in diagnostics.SNAPSHOT_GROUPS
+    for name in config_mod.cursor_web_provider_names():
+        assert name in diagnostics.PROVIDER_NAMES
+
+    document = _collect(_setup(tmp_path))
+    diagnostics.validate_document(document)
+
+    forged = deepcopy(document)
+    forged["groups"].append(
+        {
+            "name": "CURSOR-WEB-EVIL",
+            "type": "fallback",
+            "matched": 0,
+            "now": None,
+            "alive": None,
+            "probed_age": None,
+        }
+    )
+    with pytest.raises(FailClosed):
+        diagnostics.validate_document(forged)
+
+    forged = deepcopy(document)
+    forged["providers"].append({"name": "cursor-web-evil", "total": 0, "alive": 0})
+    with pytest.raises(FailClosed):
+        diagnostics.validate_document(forged)
+
+
 def test_snapshot_job_dry_run_reports_paths_without_collecting(tmp_path, capsys):
     ctx = _setup(tmp_path)
 

@@ -359,12 +359,19 @@ def test_grokbot_groups_use_individual_nodes_and_service_probes():
         assert group["type"] == "fallback"
         assert group["use"] == ["subscription"]
         assert group["filter"] == config.REGION_FILTERS[region]
-        assert group["url"] == "https://grok.com/cdn-cgi/trace"
+        assert group["url"] == config.GROKBOT_URL
         assert group["expected-status"] == 200
         assert group["interval"] == 300
         assert group["timeout"] == 8000
         assert group["lazy"] is False
         assert group["max-failed-times"] == 3
+    assert config.GROKBOT_URL == "https://grok.com/"
+    for name in ("GROKBOT", "GROKBOT-US", "GROKBOT-SG", "GROKBOT-JP"):
+        assert groups[name]["url"] == "https://grok.com/"
+    for name, (url, status) in config.GROKBOT_PROBES.items():
+        if name in config.GROKBOT_WEB_GROUPS:
+            continue
+        assert groups[name]["url"] == url, f"{name} must keep its measured endpoint"
     assert "GROKBOT" in groups["GLOBAL"]["proxies"]
 
     rules = document["rules"]
@@ -565,8 +572,16 @@ def test_cursor_source_combinations_valid_nodes_and_supplement():
     for name in config.CURSOR_PROBES:
         provider_name, _file = config.CURSOR_PROVIDERS[name]
         assert groups[name]["proxies"] == ["REJECT", f"{name}-US", f"{name}-JP", f"{name}-OTHER"]
+        expected_use = [provider_name]
+        if name == config.CURSOR_AGENTN_GROUP:
+            expected_use.append(config.CURSOR_AGENTN_VALID_PROVIDER)
         for region in ("US", "JP", "OTHER"):
-            assert groups[f"{name}-{region}"]["use"] == [provider_name]
+            assert groups[f"{name}-{region}"]["use"] == expected_use
+    for region in ("US", "JP", "OTHER"):
+        assert groups[f"{config.CURSOR_WEB_GROUP}-{region}"]["use"] == [
+            config.CURSOR_PROVIDERS["CURSOR"][0],
+            config.CURSOR_WEB_VALID_PROVIDER,
+        ]
 
     text = config.render(
         _template(),
@@ -581,9 +596,282 @@ def test_cursor_source_combinations_valid_nodes_and_supplement():
     groups = {group["name"]: group for group in document["proxy-groups"]}
     for name in config.CURSOR_PROBES:
         use = groups[f"{name}-US"]["use"]
-        assert use == [config.CURSOR_PROVIDERS[name][0]]
+        expected_use = [config.CURSOR_PROVIDERS[name][0]]
+        if name == config.CURSOR_AGENTN_GROUP:
+            expected_use.append(config.CURSOR_AGENTN_VALID_PROVIDER)
+        assert use == expected_use
         assert len(use) == len(set(use)), "provider list must be deduplicated"
         assert "DIRECT" not in use
+    for region in ("US", "JP", "OTHER"):
+        assert groups[f"{config.CURSOR_WEB_GROUP}-{region}"]["use"] == [
+            config.CURSOR_PROVIDERS["CURSOR"][0],
+            config.CURSOR_WEB_VALID_PROVIDER,
+            config.CURSOR_WEB_SOURCE1_PROVIDER,
+        ]
+
+
+def test_cursor_agentn_node_valid_provider_is_gated_and_scoped():
+    """The optional AgentN valid pool is presence-gated, strictly scoped and
+    forced onto certificate verification."""
+    # Disabled: no provider, leaves keep the single base provider.
+    plain = yaml.safe_load(_render("tun"))
+    assert config.CURSOR_AGENTN_VALID_PROVIDER not in plain["proxy-providers"]
+    groups = {group["name"]: group for group in plain["proxy-groups"]}
+    for region in ("US", "JP", "OTHER"):
+        assert groups[f"CURSOR-AGENTN-{region}"]["use"] == [
+            config.CURSOR_PROVIDERS["CURSOR-AGENTN"][0]
+        ]
+    assert "interval" not in groups["CURSOR-AGENTN"]
+
+    # Enabled: attached after cursor-agentn on the three AgentN leaves only.
+    document = yaml.safe_load(_render_valid("tun"))
+    providers = document["proxy-providers"]
+    provider = providers[config.CURSOR_AGENTN_VALID_PROVIDER]
+    assert provider["type"] == "file"
+    assert provider["path"] == config.VALID_PROVIDER_PATH
+    assert provider["interval"] == 60
+    assert provider["override"] == {
+        "skip-cert-verify": False,
+        "additional-suffix": config.CURSOR_AGENTN_VALID_SUFFIX,
+    }
+    probe = provider["health-check"]
+    agentn_url, agentn_status = config.CURSOR_PROBES["CURSOR-AGENTN"][:2]
+    assert (probe["url"], probe["expected-status"]) == (agentn_url, agentn_status)
+    assert probe["interval"] == 60
+    assert probe["timeout"] == 8000
+    assert probe["lazy"] is False
+
+    groups = {group["name"]: group for group in document["proxy-groups"]}
+    agentn_use = [
+        config.CURSOR_PROVIDERS["CURSOR-AGENTN"][0],
+        config.CURSOR_AGENTN_VALID_PROVIDER,
+    ]
+    for region in ("US", "JP", "OTHER"):
+        assert groups[f"CURSOR-AGENTN-{region}"]["use"] == agentn_use
+    parent = groups["CURSOR-AGENTN"]
+    assert parent["proxies"] == ["REJECT", "CURSOR-AGENTN-US", "CURSOR-AGENTN-JP", "CURSOR-AGENTN-OTHER"]
+    assert parent["interval"] == config.CURSOR_AGENTN_PROBE_INTERVAL
+    assert parent["timeout"] == 8000
+    assert parent["lazy"] is False
+
+    # Safe membership: no other group may draw from the optional provider.
+    agentn_leaves = {f"CURSOR-AGENTN-{region}" for region in ("US", "JP", "OTHER")}
+    for name, group in groups.items():
+        if name in agentn_leaves:
+            continue
+        assert config.CURSOR_AGENTN_VALID_PROVIDER not in (group.get("use") or [])
+    for name in ("CURSOR", "CURSOR-API5"):
+        for region in ("US", "JP", "OTHER"):
+            assert groups[f"{name}-{region}"]["use"] == [
+                config.CURSOR_PROVIDERS[name][0]
+            ]
+
+    # Certificate strictness: the override must keep verification forced.
+    broken = yaml.safe_load(_render_valid("tun"))
+    broken["proxy-providers"][config.CURSOR_AGENTN_VALID_PROVIDER]["override"] = {
+        "skip-cert-verify": True
+    }
+    with pytest.raises(config.RenderError):
+        config.audit(
+            yaml.safe_dump(broken, allow_unicode=True, sort_keys=False),
+            mode="tun",
+            valid_nodes=True,
+        )
+
+    # Exact override: dropping the required name suffix is rejected.
+    broken = yaml.safe_load(_render_valid("tun"))
+    broken["proxy-providers"][config.CURSOR_AGENTN_VALID_PROVIDER]["override"] = {
+        "skip-cert-verify": False
+    }
+    with pytest.raises(config.RenderError):
+        config.audit(
+            yaml.safe_dump(broken, allow_unicode=True, sort_keys=False),
+            mode="tun",
+            valid_nodes=True,
+        )
+
+    # Tamper rejection: a non-AgentN leaf may not borrow the provider.
+    broken = yaml.safe_load(_render_valid("tun"))
+    for group in broken["proxy-groups"]:
+        if group["name"] == "CURSOR-API5-US":
+            group["use"] = [*group["use"], config.CURSOR_AGENTN_VALID_PROVIDER]
+    with pytest.raises(config.RenderError):
+        config.audit(
+            yaml.safe_dump(broken, allow_unicode=True, sort_keys=False),
+            mode="tun",
+            valid_nodes=True,
+        )
+
+    # An enabled document cannot silently pass as a disabled render.
+    with pytest.raises(config.RenderError):
+        config.audit(
+            yaml.safe_dump(document, allow_unicode=True, sort_keys=False),
+            mode="tun",
+            valid_nodes=False,
+        )
+
+
+def test_cursor_web_exact_route_and_optional_providers():
+    document = yaml.safe_load(_render_valid("tun"))
+    groups = {group["name"]: group for group in document["proxy-groups"]}
+    providers = document["proxy-providers"]
+    provider = providers[config.CURSOR_WEB_VALID_PROVIDER]
+    assert provider["type"] == "file"
+    assert provider["path"] == config.VALID_PROVIDER_PATH
+    assert provider["interval"] == 60
+    assert provider["override"] == {
+        "skip-cert-verify": False,
+        "additional-suffix": config.CURSOR_WEB_VALID_SUFFIX,
+    }
+    probe = provider["health-check"]
+    assert (probe["url"], probe["expected-status"]) == ("https://cursor.com/", 200)
+    assert probe["timeout"] == 8000
+    assert probe["lazy"] is False
+    assert config.CURSOR_WEB_SOURCE1_PROVIDER not in providers
+
+    parent = groups[config.CURSOR_WEB_GROUP]
+    assert parent["type"] == "fallback"
+    assert parent["proxies"] == ["REJECT", "CURSOR-WEB-US", "CURSOR-WEB-JP", "CURSOR-WEB-OTHER"]
+    assert parent["url"] == "https://cursor.com/"
+    assert parent["expected-status"] == 200
+    assert parent["interval"] == 30
+    assert parent["timeout"] == 8000
+    assert parent["lazy"] is False
+    assert parent["empty-fallback"] == "REJECT"
+    for region in ("US", "JP", "OTHER"):
+        leaf = groups[f"CURSOR-WEB-{region}"]
+        assert leaf["hidden"] is True
+        assert leaf["proxies"] == ["REJECT"]
+        assert leaf["use"] == [
+            config.CURSOR_PROVIDERS["CURSOR"][0],
+            config.CURSOR_WEB_VALID_PROVIDER,
+        ]
+
+    rules = document["rules"]
+    assert rules.count(config.CURSOR_WEB_RULE) == 1
+    assert rules.index(config.CURSOR_WEB_RULE) < rules.index("DOMAIN-SUFFIX,cursor.com,CURSOR")
+    for rule in ("DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP", "DOMAIN,api.origin.cursor.com,GROKBOT-ORIGIN"):
+        assert rules.index(rule) < rules.index(config.CURSOR_WEB_RULE)
+
+
+def test_cursor_web_source1_only_keeps_old_routes_isolated():
+    document = yaml.safe_load(
+        config.render(
+            _template(),
+            secret=SECRET,
+            subscription_url=URL,
+            interval_minutes=30,
+            mode="tun",
+            source1_supplement_path="./providers/source1.yaml",
+        )
+    )
+    groups = {group["name"]: group for group in document["proxy-groups"]}
+    providers = document["proxy-providers"]
+    assert config.CURSOR_WEB_VALID_PROVIDER not in providers
+    provider = providers[config.CURSOR_WEB_SOURCE1_PROVIDER]
+    assert provider["type"] == "file"
+    assert provider["path"] == "./providers/source1.yaml"
+    assert provider["interval"] == 60
+    assert provider["override"] == {
+        "skip-cert-verify": False,
+        "additional-suffix": config.CURSOR_WEB_SOURCE1_SUFFIX,
+    }
+    for region in ("US", "JP", "OTHER"):
+        assert groups[f"CURSOR-WEB-{region}"]["use"] == [
+            config.CURSOR_PROVIDERS["CURSOR"][0],
+            config.CURSOR_WEB_SOURCE1_PROVIDER,
+        ]
+
+    # The existing CURSOR / AGENTN / API5 routes stay exactly as they were.
+    for name in config.CURSOR_PROBES:
+        provider_name, _file = config.CURSOR_PROVIDERS[name]
+        assert groups[name]["proxies"] == ["REJECT", f"{name}-US", f"{name}-JP", f"{name}-OTHER"]
+        for region in ("US", "JP", "OTHER"):
+            assert groups[f"{name}-{region}"]["use"] == [provider_name]
+
+    rules = document["rules"]
+    assert config._first_domain_rule(rules, "docs.cursor.com")[1] == "DOMAIN-SUFFIX,cursor.com,CURSOR"
+    assert not any(rule.startswith("DOMAIN,www.") for rule in rules)
+
+
+def test_cursor_web_audit_rejects_malformed_or_drifted_topology():
+    def art(doc):
+        return yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
+
+    def fresh():
+        return yaml.safe_load(_render_valid("tun"))
+
+    document = fresh()
+    parent = next(g for g in document["proxy-groups"] if g["name"] == config.CURSOR_WEB_GROUP)
+    parent["proxies"] = ["CURSOR-WEB-US", "CURSOR-WEB-JP", "CURSOR-WEB-OTHER"]
+    with pytest.raises(config.RenderError):
+        config.audit(art(document), mode="tun", valid_nodes=True)
+
+    document = fresh()
+    parent = next(g for g in document["proxy-groups"] if g["name"] == config.CURSOR_WEB_GROUP)
+    parent["interval"] = 300
+    with pytest.raises(config.RenderError):
+        config.audit(art(document), mode="tun", valid_nodes=True)
+
+    document = fresh()
+    leaf = next(g for g in document["proxy-groups"] if g["name"] == "CURSOR-WEB-US")
+    leaf["use"] = [config.CURSOR_WEB_SOURCE1_PROVIDER]
+    with pytest.raises(config.RenderError):
+        config.audit(art(document), mode="tun", valid_nodes=True)
+
+    document = fresh()
+    document["rules"].remove(config.CURSOR_WEB_RULE)
+    with pytest.raises(config.RenderError):
+        config.audit(art(document), mode="tun", valid_nodes=True)
+
+    document = fresh()
+    document["rules"].remove(config.CURSOR_WEB_RULE)
+    document["rules"].insert(
+        document["rules"].index("DOMAIN-SUFFIX,cursor.com,CURSOR") + 1,
+        config.CURSOR_WEB_RULE,
+    )
+    with pytest.raises(config.RenderError):
+        config.audit(art(document), mode="tun", valid_nodes=True)
+
+    document = fresh()
+    document["rules"].append(config.CURSOR_WEB_RULE)
+    with pytest.raises(config.RenderError):
+        config.audit(art(document), mode="tun", valid_nodes=True)
+
+    document = fresh()
+    document["rules"].insert(1, "DOMAIN,www.cursor.com,CURSOR-WEB")
+    with pytest.raises(config.RenderError):
+        config.audit(art(document), mode="tun", valid_nodes=True)
+
+    document = fresh()
+    document["proxy-providers"][config.CURSOR_WEB_VALID_PROVIDER]["path"] = "./providers/other.yaml"
+    with pytest.raises(config.RenderError):
+        config.audit(art(document), mode="tun", valid_nodes=True)
+
+    document = fresh()
+    document["proxy-providers"][config.CURSOR_WEB_VALID_PROVIDER]["interval"] = 3600
+    with pytest.raises(config.RenderError):
+        config.audit(art(document), mode="tun", valid_nodes=True)
+
+    document = fresh()
+    del document["proxy-providers"][config.CURSOR_WEB_VALID_PROVIDER]
+    with pytest.raises(config.RenderError):
+        config.audit(art(document), mode="tun", valid_nodes=True)
+
+    document = fresh()
+    leaf = next(g for g in document["proxy-groups"] if g["name"] == "CURSOR-WEB-OTHER")
+    del leaf["empty-fallback"]
+    with pytest.raises(config.RenderError):
+        config.audit(art(document), mode="tun", valid_nodes=True)
+
+    document = fresh()
+    document["proxy-providers"][config.CURSOR_WEB_SOURCE1_PROVIDER] = {
+        "type": "file",
+        "path": "./providers/source1.yaml",
+        "override": {"skip-cert-verify": False},
+    }
+    with pytest.raises(config.RenderError):
+        config.audit(art(document), mode="tun", valid_nodes=True)
 
 
 def _render_valid(mode: str = "tun") -> str:
@@ -610,7 +898,7 @@ def test_valid_nodes_mode_switches_gpt_and_us_fast_to_the_valid_pool():
     gpt = groups["GPT"]
     assert gpt["type"] == "select"
     assert gpt["use"] == [config.VALID_PROVIDER_NAME]
-    assert gpt["proxies"] == ["AUTO-FOREIGN"], "manual fallback member stays"
+    assert gpt["proxies"] == ["REJECT"], "cold load fails closed on the built-in REJECT"
 
     us_fast = groups["US-FAST"]
     assert us_fast["type"] == "fallback"
@@ -625,10 +913,37 @@ def test_valid_nodes_mode_switches_gpt_and_us_fast_to_the_valid_pool():
         assert groups[name]["use"] == ["subscription"]
 
 
+def test_valid_nodes_mode_rerenders_reject_as_the_safe_first_member():
+    """A cold load must be fail-closed: REJECT first, provider members after."""
+    first = yaml.safe_load(_render_valid("tun"))
+    again = yaml.safe_load(
+        config.render(
+            _template(),
+            secret=SECRET,
+            subscription_url=URL,
+            interval_minutes=30,
+            mode="tun",
+            valid_nodes=True,
+            source1_supplement_path="./providers/source1.yaml",
+        )
+    )
+    for document in (first, again):
+        gpt = next(g for g in document["proxy-groups"] if g["name"] == "GPT")
+        assert gpt["proxies"] == ["REJECT"]
+        assert gpt["use"] == [config.VALID_PROVIDER_NAME]
+
+
 def test_valid_nodes_mode_audit_rejects_drift():
     document = yaml.safe_load(_render_valid("tun"))
     groups = {group["name"]: group for group in document["proxy-groups"]}
     groups["GPT"]["type"] = "fallback"  # the entry cannot manage a fallback
+    broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    with pytest.raises(config.RenderError):
+        config.audit(broken, mode="tun", valid_nodes=True)
+
+    document = yaml.safe_load(_render_valid("tun"))
+    groups = {group["name"]: group for group in document["proxy-groups"]}
+    groups["GPT"]["proxies"] = ["AUTO-FOREIGN"]  # old default is no longer fail-closed
     broken = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
     with pytest.raises(config.RenderError):
         config.audit(broken, mode="tun", valid_nodes=True)

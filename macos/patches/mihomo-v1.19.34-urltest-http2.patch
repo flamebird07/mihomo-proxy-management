@@ -1,0 +1,4 @@
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -237,0 +238 @@
++		ForceAttemptHTTP2:     true,

@@ -18,8 +18,8 @@ nodes into the local machine's assignment.  Cross-platform contract:
    mihomo file provider inside the ``-d`` home) from the valid table;
 4. *apply*                      - re-render on a valid-provider presence
    change and hot-reload the provider when its content changes;
-5. ``switch_gpt``               - verify GPT candidates in an isolated core
-   and update the live selector in US, SG, JP order.
+5. ``switch_gpt``               - verify the live GPT member first and keep it
+   when it is healthy; otherwise rescue in verified US, SG, JP order.
 
 Everything runs from the **installed** tree (``libexec/scripts`` + the
 installed mihomo binary); a missing installed binary or package fails closed
@@ -442,6 +442,13 @@ _AD_NODE_NAME = re.compile(r"★|官网|招募|防丢失|网不通|更新订阅|
 _GPT_UNSUPPORTED_NAME = re.compile(
     r"香港|🇭🇰|\bHK\b|俄罗斯|🇷🇺|\bRU\b|伊朗|🇮🇷|\bIR\b|朝鲜|🇰🇵", re.IGNORECASE)
 _GPT_REGIONS = ("US", "SG", "JP")
+#: Selector members that are not real provider nodes: built-in outbounds,
+#: synthetic groups and the safe cold-load default.  A current member in this
+#: set is never sticky; it is always eligible for a verified rescue.
+_GPT_NON_PROVIDER_MEMBERS = frozenset({
+    "AUTO-FOREIGN", "DIRECT", "REJECT", "COMPATIBLE", "PROXY", "GLOBAL",
+    *config.GPT_MEMBERS,
+})
 _GPT_BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 _GPT_BLOCK_MARKERS = (b"_cf_chl_opt",
@@ -459,9 +466,24 @@ def _gpt_http_body(port: int, url: str) -> bytes:
     )
     if result.returncode != 0:
         return b""
-    headers, _, body = result.stdout.partition(b"\r\n\r\n")
-    status = headers.split(b"\r\n", 1)[0].split()
-    if status[1:2] != [b"200"] or b"\r\ncf-mitigated:" in headers.lower():
+    # A proxy may emit one or more leading informational (1xx) responses, e.g.
+    # 103 Early Hints, before the final response; only the final block decides
+    # the outcome and carries the body.
+    blocks = result.stdout
+    while True:
+        headers, separator, body = blocks.partition(b"\r\n\r\n")
+        if not separator:
+            return b""
+        status = headers.split(b"\r\n", 1)[0].split()
+        try:
+            code = int(status[1])
+        except (IndexError, ValueError):
+            return b""
+        if 100 <= code < 200:
+            blocks = body
+            continue
+        break
+    if code != 200 or b"\r\ncf-mitigated:" in headers.lower():
         return b""
     return body
 
@@ -479,7 +501,10 @@ def _gpt_probe_session(layout: Layout, names: list[str]):
     with open(layout.valid_provider_file, encoding="utf-8") as handle:
         provider = config._yaml().safe_load(handle)
     candidates = set(names)
-    nodes = {node["name"]: node for node in provider["proxies"]
+    # Copy each candidate and pin the isolated probe to the enforced production
+    # provider setting; the parsed upstream dicts are never mutated.
+    nodes = {node["name"]: {**node, "skip-cert-verify": False}
+             for node in provider["proxies"]
              if isinstance(node, dict) and node.get("name") in candidates}
     if not nodes:
         yield lambda _name: None
@@ -509,9 +534,39 @@ def _gpt_probe_session(layout: Layout, names: list[str]):
         yield verify
 
 
+def _gpt_member_region(layout: Layout, name: str) -> str | None:
+    """Strictly verify one live member, retrying a single transient miss.
+
+    The live selector's current member is probed before any group-wide delay
+    call.  A healthy exit is kept even when a faster alternative exists, so one
+    transient probe failure must not move the user: a miss is retried exactly
+    once and the first success ends the probe.
+    """
+    try:
+        with _gpt_probe_session(layout, [name]) as verify:
+            for _attempt in range(2):
+                try:
+                    region = verify(name)
+                except Exception:  # noqa: BLE001 - a failed attempt is retried once
+                    continue
+                if region in _GPT_REGIONS:
+                    return region
+    except Exception:  # noqa: BLE001 - no probe session: current stays unverified
+        return None
+    return None
+
+
 def switch_gpt(layout: Layout, *, say: Callable[[str], None] = print,
                api_json: Callable[..., dict] | None = None) -> str | None:
-    """Select a verified GPT exit by region first and trace delay second."""
+    """Keep a verified live GPT exit; rescue in verified US -> SG -> JP order.
+
+    The selector's current member is checked first.  When it is a named,
+    eligible provider node that passes the strict trace+homepage probe it is
+    kept regardless of geography or latency, and keeping it never issues a PUT.
+    Only an unverified/failed current - or the built-in safe default
+    (``REJECT``/``AUTO-FOREIGN`` and other non-node members) - triggers the
+    group-wide delay call and a region-ordered rescue.
+    """
     import urllib.parse
 
     _api, secret = _controller_api(layout)
@@ -528,6 +583,41 @@ def switch_gpt(layout: Layout, *, say: Callable[[str], None] = print,
     if provider_hash != _loaded_provider_hash(layout):
         say("node-pipeline: node-valid reload pending; GPT switch deferred")
         return None
+    members = set(gpt.get("all") or ())
+
+    def _eligible(name: object) -> bool:
+        return (
+            isinstance(name, str)
+            and name in members
+            and name not in _GPT_NON_PROVIDER_MEMBERS
+            and not _AD_NODE_NAME.search(name)
+            and not _GPT_UNSUPPORTED_NAME.search(name)
+        )
+
+    def _live_unchanged(expected_now: object, selected: str) -> bool:
+        """One post-probe readback: the accepted result is still live and the
+        pool generation did not move on disk or in the loaded kernel."""
+        try:
+            live = call("/proxies/GPT")
+        except Exception:  # noqa: BLE001 - an unreadable controller is churn
+            return False
+        return (
+            (live.get("type") or "").lower() == "selector"
+            and live.get("now") == expected_now
+            and selected in (live.get("all") or ())
+            and provider_hash == _provider_hash(layout)
+            and provider_hash == _loaded_provider_hash(layout)
+        )
+
+    if _eligible(current):
+        region = _gpt_member_region(layout, current)
+        if region in _GPT_REGIONS:
+            if not _live_unchanged(current, current):
+                say("node-pipeline: GPT changed during verification; switch skipped")
+                return None
+            say(f"node-pipeline: GPT keeping {_anon(current)} ({region})")
+            return current
+
     try:
         delays = call("/group/GPT/delay?timeout=3000&expected=200&url="
                       + urllib.parse.quote(config.GPT_URL, safe=""))
@@ -538,40 +628,40 @@ def switch_gpt(layout: Layout, *, say: Callable[[str], None] = print,
     if not isinstance(delays, dict):
         say("node-pipeline: group delay returned no map; keeping " + _anon(current))
         return None
-    members = set(gpt.get("all") or ()) - {"AUTO-FOREIGN", "DIRECT", "COMPATIBLE"}
+    # The current member was already probed (twice when it failed); do not
+    # probe it a third time while rescuing.
     names = sorted(
         (name for name, delay in delays.items()
-         if name in members and type(delay) is int and delay > 0
-         and not _AD_NODE_NAME.search(name) and not _GPT_UNSUPPORTED_NAME.search(name)),
-        key=lambda name: (delays[name], name != current, name),
+         if name != current and _eligible(name)
+         and type(delay) is int and delay > 0),
+        key=lambda name: (delays[name], name),
     )
     if not names:
         say("node-pipeline: no alive GPT pool member; keeping " + _anon(current))
         return None
 
     verified: dict[str, str] = {}
-    with _gpt_probe_session(layout, names) as verify:
-        for name in names:
-            region = verify(name)
-            if region in _GPT_REGIONS:
-                verified.setdefault(region, name)
-                if region == "US":
-                    break
+    try:
+        with _gpt_probe_session(layout, names) as verify:
+            for name in names:
+                region = verify(name)
+                if region in _GPT_REGIONS:
+                    verified.setdefault(region, name)
+                    if region == "US":
+                        break
+    except Exception as exc:  # noqa: BLE001 - unverifiable pool: keep current
+        say("node-pipeline: GPT probe unavailable, keeping " + _anon(current)
+            + ": " + type(exc).__name__)
+        return None
     best_region = next((region for region in _GPT_REGIONS if region in verified), None)
     if best_region is None:
         say("node-pipeline: no verified US/SG/JP GPT exit; keeping " + _anon(current))
         return None
     best_name = verified[best_region]
     details = f"{_anon(best_name)} ({best_region}, {delays[best_name]}ms)"
-    live = call("/proxies/GPT")
-    if ((live.get("type") or "").lower() != "selector" or live.get("now") != current
-            or best_name not in (live.get("all") or ())
-            or provider_hash != _provider_hash(layout)):
+    if not _live_unchanged(current, best_name):
         say("node-pipeline: GPT changed during verification; switch skipped")
         return None
-    if best_name == current:
-        say(f"node-pipeline: GPT keeping {details}")
-        return best_name
     call("/proxies/GPT", method="PUT", body={"name": best_name})
     if call("/proxies/GPT").get("now") != best_name:
         raise RuntimeError("GPT selection could not be verified")
@@ -590,8 +680,8 @@ def ensure_gpt_exit(
 
     The scheduled pipeline already ends with :func:`switch_gpt`, but its job
     only has ``StartInterval``: the first tick lands one interval after load,
-    so right after a boot GPT stayed on its default member (``AUTO-FOREIGN``,
-    the fastest node - often Hong Kong, which OpenAI blocks).  The boot entry
+    so right after a boot GPT stayed on its cold-load member (assignment mode's
+    built-in ``REJECT``, or an old config's ``AUTO-FOREIGN``).  The boot entry
     calls this so "switched to mihomo" and "GPT has a working exit" are the
     same event.
 

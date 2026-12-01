@@ -550,6 +550,7 @@ class _FakeAPI:
         self.now = now
         self.gtype = gtype
         self.puts: list[str] = []
+        self.delay_calls = 0
 
     def json(self, path, method="GET", body=None):
         if path == "/proxies/GPT" and method == "PUT":
@@ -560,6 +561,7 @@ class _FakeAPI:
             return {"type": self.gtype, "now": self.now, "all": list(self.members)}
         assert path.startswith("/group/GPT/delay?")
         assert "expected=200" in path
+        self.delay_calls += 1
         return self.delays
 
 
@@ -603,19 +605,174 @@ def test_switch_gpt_prefers_verified_egress_over_latency_and_name(
     assert fake.puts == [expected]
 
 
-def test_switch_gpt_picks_fastest_verified_member_within_region(tmp_path, gpt_exits):
+def test_switch_gpt_keeps_a_healthy_slower_current_without_group_delay_or_put(
+    tmp_path, gpt_exits,
+):
     layout = _ready(tmp_path)
     fake = _FakeAPI(["US slow", "US fast", "US offline"],
                     {"US slow": 500, "US fast": 210, "US offline": 0}, now="US slow")
     gpt_exits.update({"US slow": "US", "US fast": "US"})
-    assert node_pipeline.switch_gpt(layout, api_json=fake.json) == "US fast"
-    assert fake.puts == ["US fast"]
+    assert node_pipeline.switch_gpt(layout, api_json=fake.json) == "US slow"
+    assert fake.puts == []
+    assert fake.delay_calls == 0, "a healthy current must not trigger the group delay"
+
+
+def test_switch_gpt_keeps_a_supported_jp_current_over_a_faster_us(tmp_path, gpt_exits):
+    layout = _ready(tmp_path)
+    fake = _FakeAPI(["US fast", "JP Cappuccino"],
+                    {"US fast": 80, "JP Cappuccino": 260}, now="JP Cappuccino")
+    gpt_exits.update({"US fast": "US", "JP Cappuccino": "JP"})
+    assert node_pipeline.switch_gpt(layout, api_json=fake.json) == "JP Cappuccino"
+    assert fake.puts == []
+    assert fake.delay_calls == 0
+
+
+def test_switch_gpt_recovers_the_current_after_one_transient_probe_failure(
+    tmp_path, monkeypatch,
+):
+    layout = _ready(tmp_path)
+    fake = _FakeAPI(["JP steady", "US fast"], {"JP steady": 200, "US fast": 60},
+                    now="JP steady")
+    attempts: list[str] = []
+
+    @contextmanager
+    def session(_layout, names):
+        def verify(name):
+            attempts.append(name)
+            return None if len(attempts) == 1 else "JP"
+        yield verify
+
+    monkeypatch.setattr(node_pipeline, "_gpt_probe_session", session)
+    assert node_pipeline.switch_gpt(layout, api_json=fake.json) == "JP steady"
+    assert attempts == ["JP steady", "JP steady"], "one transient miss is retried once"
+    assert fake.puts == []
+    assert fake.delay_calls == 0, "recovery happens before any rescue search"
+
+
+def test_switch_gpt_rescues_a_reject_default_in_verified_region_order(tmp_path, gpt_exits):
+    layout = _ready(tmp_path)
+    fake = _FakeAPI(["REJECT", "SG Nitro", "JP Cappuccino", "US slow"],
+                    {"SG Nitro": 40, "JP Cappuccino": 60, "US slow": 300}, now="REJECT")
+    gpt_exits.update({"SG Nitro": "SG", "JP Cappuccino": "JP", "US slow": "US"})
+    assert node_pipeline.switch_gpt(layout, api_json=fake.json) == "US slow"
+    assert fake.puts == ["US slow"]
+    assert fake.delay_calls == 1
 
 
 def test_switch_gpt_keeps_current_when_no_candidate_passes(tmp_path, gpt_exits):
     layout = _ready(tmp_path)
     fake = _FakeAPI(["US offline", "US trace only"], {"US offline": 0, "US trace only": 300})
     gpt_exits["US trace only"] = None
+    assert node_pipeline.switch_gpt(layout, api_json=fake.json) is None
+    assert fake.puts == []
+
+
+def test_switch_gpt_refuses_when_provider_generation_changes_during_rescue(
+    tmp_path, monkeypatch,
+):
+    layout = _ready(tmp_path)
+    os.makedirs(layout.node_state_dir, exist_ok=True)
+    Path(layout.valid_provider_file).write_text("proxies: []\n", encoding="utf-8")
+    Path(os.path.join(layout.node_state_dir, "provider.sha256")).write_text(
+        node_pipeline._provider_hash(layout) + "\n", encoding="utf-8")
+    fake = _FakeAPI(["US candidate"], {"US candidate": 100})
+
+    @contextmanager
+    def session(_layout, names):
+        # A rebuild lands while the candidates are being verified.
+        Path(layout.valid_provider_file).write_text(
+            "proxies:\n  - name: rebuilt\n", encoding="utf-8")
+        yield lambda _name: "US"
+
+    monkeypatch.setattr(node_pipeline, "_gpt_probe_session", session)
+    assert node_pipeline.switch_gpt(layout, api_json=fake.json) is None
+    assert fake.puts == []
+
+
+def _match_provider_generation(layout) -> None:
+    os.makedirs(layout.node_state_dir, exist_ok=True)
+    Path(layout.valid_provider_file).write_text("proxies: []\n", encoding="utf-8")
+    generation = node_pipeline._provider_hash(layout)
+    Path(os.path.join(layout.node_state_dir, "provider.sha256")).write_text(
+        generation + "\n", encoding="utf-8")
+
+
+def test_switch_gpt_refuses_when_current_changes_during_the_sticky_probe(
+    tmp_path, monkeypatch,
+):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    fake = _FakeAPI(["US steady", "US fast"], {"US steady": 500, "US fast": 100},
+                    now="US steady")
+
+    @contextmanager
+    def session(_layout, names):
+        fake.now = "manual pick"
+        yield lambda _name: "US"
+
+    monkeypatch.setattr(node_pipeline, "_gpt_probe_session", session)
+    assert node_pipeline.switch_gpt(layout, api_json=fake.json) is None
+    assert fake.puts == []
+    assert fake.delay_calls == 0, "churn during the sticky probe aborts the tick"
+
+
+def test_switch_gpt_refuses_when_loaded_marker_changes_during_the_sticky_probe(
+    tmp_path, monkeypatch,
+):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    marker = os.path.join(layout.node_state_dir, "provider.sha256")
+    fake = _FakeAPI(["US steady", "US fast"], {"US steady": 500, "US fast": 100},
+                    now="US steady")
+
+    @contextmanager
+    def session(_layout, names):
+        Path(marker).write_text("rebuilt-generation\n", encoding="utf-8")
+        yield lambda _name: "US"
+
+    monkeypatch.setattr(node_pipeline, "_gpt_probe_session", session)
+    assert node_pipeline.switch_gpt(layout, api_json=fake.json) is None
+    assert fake.puts == []
+    assert fake.delay_calls == 0
+
+
+def test_switch_gpt_refuses_when_loaded_marker_changes_during_rescue(
+    tmp_path, monkeypatch,
+):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    marker = os.path.join(layout.node_state_dir, "provider.sha256")
+    fake = _FakeAPI(["REJECT", "US candidate"], {"US candidate": 100}, now="REJECT")
+
+    @contextmanager
+    def session(_layout, names):
+        Path(marker).write_text("rebuilt-generation\n", encoding="utf-8")
+        yield lambda _name: "US"
+
+    monkeypatch.setattr(node_pipeline, "_gpt_probe_session", session)
+    assert node_pipeline.switch_gpt(layout, api_json=fake.json) is None
+    assert fake.puts == []
+
+
+def test_switch_gpt_refuses_when_the_manual_selection_changes_during_rescue(
+    tmp_path, gpt_exits,
+):
+    layout = _ready(tmp_path)
+
+    class _Manual(_FakeAPI):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.gets = 0
+
+        def json(self, path, method="GET", body=None):
+            if path == "/proxies/GPT" and method == "GET":
+                self.gets += 1
+                if self.gets >= 2:
+                    self.now = "manual pick"
+            return super().json(path, method, body)
+
+    fake = _Manual(["US candidate"], {"US candidate": 100})
+    gpt_exits.update({"US candidate": "US"})
     assert node_pipeline.switch_gpt(layout, api_json=fake.json) is None
     assert fake.puts == []
 
@@ -677,6 +834,9 @@ def test_ensure_gpt_exit_skips_without_a_valid_provider(tmp_path):
     ("response", "accepted"),
     [(b"HTTP/2 200\r\ncontent-type: text/html\r\n\r\n<body>ChatGPT</body>", True),
      (b"HTTP/2 200\r\nCf-Mitigated: challenge\r\n\r\nchallenge", False),
+     (b"HTTP/2 103\r\nlink: </a.css>; rel=preload\r\n\r\n"
+      b"HTTP/2 200\r\ncontent-type: text/html\r\n\r\n<body>ChatGPT</body>", True),
+     (b"HTTP/2 103\r\n\r\nHTTP/2 200\r\nCf-Mitigated: challenge\r\n\r\nchallenge", False),
      (b"HTTP/2 403\r\n\r\nblocked", False),
      (b"HTTP/2 302\r\nlocation: https://example.invalid\r\n\r\nredirect", False)],
 )
@@ -690,6 +850,20 @@ def test_gpt_probe_http_requires_200_and_rejects_mitigation(
 
     monkeypatch.setattr(node_pipeline.subprocess, "run", run)
     assert bool(node_pipeline._gpt_http_body(17890, "https://chatgpt.com/")) is accepted
+
+
+def test_gpt_probe_http_returns_only_the_final_response_body(monkeypatch):
+    response = (b"HTTP/2 103\r\nlink: </a.css>; rel=preload\r\n\r\n"
+                b"HTTP/2 200\r\ncontent-type: text/html\r\n\r\n"
+                b"<body>ChatGPT</body>")
+    monkeypatch.setattr(
+        node_pipeline.subprocess,
+        "run",
+        lambda argv, **_kwargs: node_pipeline.subprocess.CompletedProcess(
+            argv, 0, stdout=response),
+    )
+    assert node_pipeline._gpt_http_body(
+        17890, "https://chatgpt.com/") == b"<body>ChatGPT</body>"
 
 
 @pytest.mark.parametrize(
@@ -707,12 +881,14 @@ def test_gpt_probe_session_requires_supported_exit_and_unblocked_homepage(
     from node_ops import probe
 
     layout = _ready(tmp_path)
-    Path(layout.valid_provider_file).write_text("proxies: [{name: candidate, type: direct}]")
+    Path(layout.valid_provider_file).write_text(
+        "proxies: [{name: candidate, type: direct, skip-cert-verify: true}]")
     monkeypatch.setattr(node_pipeline, "_default_interface", lambda: "en0")
 
     @contextmanager
     def isolated_session(_self, nodes, names, *, interface):
         assert [node["name"] for node in nodes] == names == ["candidate"]
+        assert nodes[0]["skip-cert-verify"] is False
         assert interface == "en0"
         yield "http://127.0.0.1:17891", 17890
 

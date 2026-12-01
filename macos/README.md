@@ -157,6 +157,48 @@ root（`system profile`）安装时，安装器会对 `support`、`state`、`pro
 解释器**（`MPM_PYTHON` 或 `sys.executable`），不再默认 `/usr/bin/python3`（stock macOS
 为 3.9 且无 PyYAML）。运行时仍可用 `MPM_PYTHON=/path/to/python3` 覆盖。
 
+### Cursor CLI 所需的 Mihomo 内核
+
+Cursor 的 AgentN 健康检查需要协商 HTTP/2。Mihomo v1.19.34 的测速请求使用自定义拨号器和
+TLS 配置，默认只尝试 HTTP/1.1。使用下面的补丁构建该版本后，测速会尝试协商 HTTP/2，
+同时仍支持 HTTP/1.1 和原有的 TLS 证书验证。补丁只用于 macOS 的这条部署路径。
+
+从本仓库根目录运行。验收使用 Go 1.26.11，构建目标为 Darwin arm64。
+
+```sh
+repo="$PWD"
+build_dir="$(mktemp -d)"
+go mod download -json github.com/metacubex/mihomo@v1.19.34 > "$build_dir/module.json"
+upstream="$(python3 - "$build_dir/module.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    module = json.load(source)
+if module.get("Sum") != "h1:+nkzw4xRehvk2ldLHMelXszd0ES1ysE/ArL92KPfQno=":
+    raise SystemExit("unexpected upstream Mihomo source checksum")
+print(module["Dir"])
+PY
+)"
+test -d "$upstream" || exit 1
+cp -R "$upstream" "$build_dir/source"
+chmod u+w "$build_dir/source/adapter" "$build_dir/source/adapter/adapter.go"
+(
+    set -e
+    cd "$build_dir/source"
+    git apply --unidiff-zero "$repo/macos/patches/mihomo-v1.19.34-urltest-http2.patch"
+    CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags with_gvisor -trimpath \
+        -ldflags '-X github.com/metacubex/mihomo/constant.Version=v1.19.34 -w -s -buildid=' \
+        -o "$build_dir/mihomo" .
+)
+go build -o "$build_dir/http-versions-fixture" "$repo/macos/tests/fixtures/mihomo_urltest_protocols.go"
+python3 "$repo/macos/tests/check_mihomo_urltest.py" \
+    --candidate "$build_dir/mihomo" --fixture "$build_dir/http-versions-fixture"
+```
+
+在 macOS 安装时，将 `MPM_MIHOMO_BINARY` 指向通过验收的 `$build_dir/mihomo`。已经运行的
+LaunchDaemon 会使用启动时固定的内核副本，替换安装工件后需要在维护窗口重启代理服务。
+
 ## 3. KeepAlive、崩溃拉起与“开机不自启”
 
 plist 固定为：

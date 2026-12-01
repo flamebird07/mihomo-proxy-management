@@ -2195,10 +2195,12 @@ def _start_mixed(
 def _ensure_gpt_allocation(ctx: Context, report: Report) -> None:
     """Re-pin GPT right after a core (re)load; best effort, never fatal.
 
-    Every load recreates the proxy groups, so the ``GPT`` selector comes back
-    on its first member (``AUTO-FOREIGN``) - a url-test that picks the fastest
-    node, often Hong Kong, which OpenAI blocks.  Re-running the verified pick
-    keeps "core (re)started" and "GPT has a working exit" the same event.
+    Every load recreates the proxy groups, so assignment mode's ``GPT``
+    selector comes back on its first member, the built-in ``REJECT`` (fail
+    closed until a supported outbound is chosen).  Re-running the verified
+    pick keeps "core (re)started" and "GPT has a working exit" the same event;
+    the pick itself is always an actual trace+homepage probe, never a
+    country claim in a node name.
     """
     if not os.path.isfile(ctx.layout.valid_provider_file):
         # No measured pool yet: GPT is the regional fallback, nothing to switch.

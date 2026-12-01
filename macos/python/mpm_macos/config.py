@@ -81,7 +81,12 @@ CURSOR_OTHER_EXCLUDE = "`".join((US_FILTER, JP_FILTER))
 US_FAST_URL = "https://www.gstatic.com/generate_204"
 AUTO_FOREIGN_URL = "https://www.gstatic.com/generate_204"
 GPT_URL = "https://chatgpt.com/cdn-cgi/trace"
-GROKBOT_URL = "https://grok.com/cdn-cgi/trace"
+#: The live homepage answers 200 through healthy JP nodes; the old
+#: ``/cdn-cgi/trace`` path answered 404 on both, so the web GROKBOT pool had no
+#: working probe.  Only the web group and its regional subgroups use this URL;
+#: the desktop/API/origin probes keep their measured endpoints.
+GROKBOT_URL = "https://grok.com/"
+GROKBOT_WEB_GROUPS = ("GROKBOT", "GROKBOT-US", "GROKBOT-SG", "GROKBOT-JP")
 GROKBOT_FILTER = "`".join([US_FILTER, SG_FILTER, JP_FILTER, ".*"])
 GROKBOT_PROBES = {
     "GROKBOT": (GROKBOT_URL, 200),
@@ -131,9 +136,61 @@ CURSOR_PROVIDERS: dict[str, tuple[str, str]] = {
     "CURSOR-API5": ("cursor-api5", "cursor-api5.yaml"),
 }
 
+#: Optional file provider for CURSOR-AGENTN only, drawn from the measured
+#: valid-node pool.  Production AgentN cannot use node-valid today, so this is
+#: presence-gated: it is attached after the base agentn provider on the three
+#: regional leaves only when ``valid_nodes`` is enabled.
+CURSOR_AGENTN_GROUP = "CURSOR-AGENTN"
+CURSOR_AGENTN_VALID_PROVIDER = "cursor-agentn-node-valid"
+CURSOR_AGENTN_VALID_SUFFIX = " [agentn-valid]"
+CURSOR_AGENTN_PROBE_INTERVAL = 30
+
+
+def cursor_agentn_leaf_use(*, valid_nodes: bool) -> list[str]:
+    """Member providers for a CURSOR-AGENTN leaf: base first, valid optional."""
+    use = [CURSOR_PROVIDERS[CURSOR_AGENTN_GROUP][0]]
+    if valid_nodes:
+        use.append(CURSOR_AGENTN_VALID_PROVIDER)
+    return use
+
 
 def cursor_provider_names() -> tuple[str, ...]:
     return tuple(name for name, _file in CURSOR_PROVIDERS.values())
+
+
+#: Narrowly-scoped exact homepage fallback.  ``DOMAIN,cursor.com,CURSOR-WEB``
+#: precedes the broad ``DOMAIN-SUFFIX,cursor.com,CURSOR`` rule; every other
+#: Cursor host keeps the original CURSOR route.  The web pool always draws from
+#: ``cursor-gateway`` first, then optionally from the measured/valid and
+#: source-1 file pools when those are declared.  The two optional file
+#: providers rename their members with an extra suffix so nodes shared with the
+#: general pools cannot collide in the joined member list.
+CURSOR_WEB_GROUP = "CURSOR-WEB"
+CURSOR_WEB_RULE = "DOMAIN,cursor.com,CURSOR-WEB"
+CURSOR_WEB_LEAVES = (f"{CURSOR_WEB_GROUP}-US", f"{CURSOR_WEB_GROUP}-JP", f"{CURSOR_WEB_GROUP}-OTHER")
+CURSOR_WEB_PROBE_INTERVAL = 30
+CURSOR_WEB_VALID_PROVIDER = "cursor-web-node-valid"
+CURSOR_WEB_VALID_SUFFIX = " [web-valid]"
+CURSOR_WEB_SOURCE1_PROVIDER = "cursor-web-source1-local"
+CURSOR_WEB_SOURCE1_SUFFIX = " [web-source1]"
+CURSOR_WEB_PROVIDERS: tuple[tuple[str, str], ...] = (
+    (CURSOR_WEB_VALID_PROVIDER, CURSOR_WEB_VALID_SUFFIX),
+    (CURSOR_WEB_SOURCE1_PROVIDER, CURSOR_WEB_SOURCE1_SUFFIX),
+)
+
+
+def cursor_web_provider_names() -> tuple[str, ...]:
+    return tuple(name for name, _suffix in CURSOR_WEB_PROVIDERS)
+
+
+def cursor_web_leaf_use(*, valid_nodes: bool, source1_supplement: bool) -> list[str]:
+    """Member providers for a CURSOR-WEB leaf: gateway first, optionals after."""
+    use = [CURSOR_PROVIDERS["CURSOR"][0]]
+    if valid_nodes:
+        use.append(CURSOR_WEB_VALID_PROVIDER)
+    if source1_supplement:
+        use.append(CURSOR_WEB_SOURCE1_PROVIDER)
+    return use
 
 #: mihomo's provider ``interval`` is in **seconds**; the operator input is in
 #: minutes and one hour is the floor (a 60-second refresh hammered the
@@ -345,7 +402,11 @@ def render(
                 "lazy": PROVIDER_HEALTHCHECK_LAZY,
             },
         }
-    _apply_proxy_groups(document, valid_nodes=valid_nodes)
+    _apply_proxy_groups(
+        document,
+        valid_nodes=valid_nodes,
+        source1_supplement_path=source1_supplement_path,
+    )
     if source1_supplement_path:
         providers["source1-local"] = {
             "type": "file",
@@ -356,6 +417,12 @@ def render(
         for group in document["proxy-groups"]:
             if PROVIDER_NAME in (group.get("use") or []):
                 group["use"] = list(dict.fromkeys([*group["use"], "source1-local"]))
+    _add_cursor_web_providers(
+        providers,
+        valid_nodes=valid_nodes,
+        source1_supplement_path=source1_supplement_path,
+    )
+    _add_cursor_agentn_valid_provider(providers, valid_nodes=valid_nodes)
     _apply_rules(document)
 
     text = yaml.safe_dump(document, allow_unicode=True, sort_keys=False, width=120)
@@ -407,6 +474,56 @@ def _add_cursor_providers(
         }
 
 
+def _cursor_web_file_provider(
+    path: str, suffix: str, *, group: str = "CURSOR"
+) -> dict[str, Any]:
+    """File provider feeding a Cursor endpoint group, with a collision-free name suffix."""
+    url, status, _interval = CURSOR_PROBES[group]
+    return {
+        "type": "file",
+        "path": path,
+        "interval": PROVIDER_HEALTHCHECK_INTERVAL,
+        "override": {**PROVIDER_OVERRIDE, "additional-suffix": suffix},
+        "health-check": {
+            "enable": True,
+            "url": url,
+            "expected-status": status,
+            "interval": PROVIDER_HEALTHCHECK_INTERVAL,
+            "timeout": PROVIDER_HEALTHCHECK_TIMEOUT,
+            "lazy": PROVIDER_HEALTHCHECK_LAZY,
+        },
+    }
+
+
+def _add_cursor_web_providers(
+    providers: dict[str, Any],
+    *,
+    valid_nodes: bool,
+    source1_supplement_path: str | None,
+) -> None:
+    """Add the optional CURSOR-WEB file providers only when their base exists."""
+    if valid_nodes:
+        providers[CURSOR_WEB_VALID_PROVIDER] = _cursor_web_file_provider(
+            VALID_PROVIDER_PATH, CURSOR_WEB_VALID_SUFFIX
+        )
+    if source1_supplement_path:
+        providers[CURSOR_WEB_SOURCE1_PROVIDER] = _cursor_web_file_provider(
+            source1_supplement_path, CURSOR_WEB_SOURCE1_SUFFIX
+        )
+
+
+def _add_cursor_agentn_valid_provider(
+    providers: dict[str, Any], *, valid_nodes: bool
+) -> None:
+    """Attach the optional valid-node file provider to CURSOR-AGENTN only."""
+    if valid_nodes:
+        providers[CURSOR_AGENTN_VALID_PROVIDER] = _cursor_web_file_provider(
+            VALID_PROVIDER_PATH,
+            CURSOR_AGENTN_VALID_SUFFIX,
+            group=CURSOR_AGENTN_GROUP,
+        )
+
+
 def _replace_group(groups: list[dict[str, Any]], payload: dict[str, Any]) -> None:
     """Replace a group in place (position is semantic), or append it."""
     for index, group in enumerate(groups):
@@ -431,7 +548,12 @@ def _region_group(name: str, region: str, *, url: str, interval: int, timeout: i
     }
 
 
-def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) -> None:
+def _apply_proxy_groups(
+    document: dict[str, Any],
+    *,
+    valid_nodes: bool = False,
+    source1_supplement_path: str | None = None,
+) -> None:
     """Apply the macOS group layout on top of the shared template.
 
     * ``PROXY`` never lists raw provider nodes (``use`` removed) and cannot
@@ -492,6 +614,13 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
             if group.get("name") in GROKBOT_PROBES:
                 group["use"] = [VALID_PROVIDER_NAME, *group["use"]]
 
+    # Only the web GROKBOT groups move to the live homepage probe.  The
+    # desktop/API/origin groups keep the endpoints measured on 2026-11-29.
+    for group in groups:
+        if group.get("name") in GROKBOT_WEB_GROUPS:
+            group["url"] = GROKBOT_URL
+            group["expected-status"] = 200
+
     gpt_groups = [
         _region_group("GPT-US", "US", url=GPT_URL, interval=300, timeout=8000),
         _region_group("GPT-SG", "SG", url=GPT_URL, interval=300, timeout=8000),
@@ -499,13 +628,15 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
     ]
     if valid_nodes:
         # Assignment mode: GPT becomes the selector the upstream stability
-        # entry manages (gpt_switch_entry rejects non-selector engines);
-        # members are the measured valid nodes, AUTO-FOREIGN stays reachable
-        # as a manual safety choice.
+        # entry manages (gpt_switch_entry rejects non-selector engines).  On a
+        # cold load it must fail closed: REJECT is the only explicit member,
+        # followed by the measured provider nodes.  The verified switch picks
+        # a real outbound; country claims in node names are never a substitute
+        # for that probe.
         gpt = {
             "name": "GPT",
             "type": "select",
-            "proxies": ["AUTO-FOREIGN"],
+            "proxies": [FAIL_CLOSED_MEMBER],
             "use": [VALID_PROVIDER_NAME],
         }
     else:
@@ -554,11 +685,15 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
     # probe barrier or same-request cross-group retries after a dial failure.
     for group_name, (provider_name, _file) in CURSOR_PROVIDERS.items():
         leaves = [f"{group_name}-US", f"{group_name}-JP", f"{group_name}-OTHER"]
+        if group_name == CURSOR_AGENTN_GROUP:
+            leaf_use = cursor_agentn_leaf_use(valid_nodes=valid_nodes)
+        else:
+            leaf_use = [provider_name]
         for leaf, region in zip(leaves, ("US", "JP", "OTHER")):
             payload = {
                 "name": leaf,
                 "type": "fallback",
-                "use": [provider_name],
+                "use": list(leaf_use),
                 "filter": REGION_FILTERS[region] if region != "OTHER" else CURSOR_OTHER_FILTER,
                 "proxies": [FAIL_CLOSED_MEMBER],
                 "empty-fallback": "REJECT",
@@ -573,17 +708,64 @@ def _apply_proxy_groups(document: dict[str, Any], *, valid_nodes: bool = False) 
             if region == "OTHER":
                 payload["exclude-filter"] = CURSOR_OTHER_EXCLUDE
             _replace_group(groups, payload)
-        _replace_group(
-            groups,
-            {
-                "name": group_name,
-                "type": "fallback",
-                "proxies": [FAIL_CLOSED_MEMBER, *leaves],
-                "empty-fallback": "REJECT",
-                "url": CURSOR_PROBES[group_name][0],
-                "expected-status": CURSOR_PROBES[group_name][1],
-            },
-        )
+        parent_payload = {
+            "name": group_name,
+            "type": "fallback",
+            "proxies": [FAIL_CLOSED_MEMBER, *leaves],
+            "empty-fallback": "REJECT",
+            "url": CURSOR_PROBES[group_name][0],
+            "expected-status": CURSOR_PROBES[group_name][1],
+        }
+        if group_name == CURSOR_AGENTN_GROUP and valid_nodes:
+            # A dedicated 30 s parent probe keeps recovery from a dead agentn
+            # member prompt instead of waiting for the slower provider tick.
+            parent_payload["interval"] = CURSOR_AGENTN_PROBE_INTERVAL
+            parent_payload["timeout"] = 8000
+            parent_payload["lazy"] = False
+        _replace_group(groups, parent_payload)
+
+    # Exact cursor.com homepage fallback.  It reuses the main-site probe URL and
+    # the same strict region ordering as CURSOR but draws from its own provider
+    # set, so widening is confined to the exact DOMAIN,cursor.com route.
+    web_url, web_status, _web_interval = CURSOR_PROBES["CURSOR"]
+    web_use = cursor_web_leaf_use(
+        valid_nodes=valid_nodes,
+        source1_supplement=bool(source1_supplement_path),
+    )
+    for leaf, region in zip(CURSOR_WEB_LEAVES, ("US", "JP", "OTHER")):
+        payload = {
+            "name": leaf,
+            "type": "fallback",
+            "use": list(web_use),
+            "filter": REGION_FILTERS[region] if region != "OTHER" else CURSOR_OTHER_FILTER,
+            "proxies": [FAIL_CLOSED_MEMBER],
+            "empty-fallback": "REJECT",
+            "hidden": True,
+            "url": web_url,
+            "expected-status": web_status,
+            "interval": 300,
+            "timeout": 8000,
+            "lazy": False,
+            "max-failed-times": 3,
+        }
+        if region == "OTHER":
+            payload["exclude-filter"] = CURSOR_OTHER_EXCLUDE
+        _replace_group(groups, payload)
+    _replace_group(
+        groups,
+        {
+            "name": CURSOR_WEB_GROUP,
+            "type": "fallback",
+            "proxies": [FAIL_CLOSED_MEMBER, *CURSOR_WEB_LEAVES],
+            "empty-fallback": "REJECT",
+            "url": web_url,
+            "expected-status": web_status,
+            "interval": CURSOR_WEB_PROBE_INTERVAL,
+            "timeout": 8000,
+            "lazy": False,
+            "max-failed-times": 3,
+        },
+    )
 
 
 def _apply_rules(document: dict[str, Any]) -> None:
@@ -615,6 +797,19 @@ def _apply_rules(document: dict[str, Any]) -> None:
             0,
         )
     cleaned[anchor:anchor] = [*GPT_RULES, "DOMAIN-SUFFIX,muse.ai,US-FAST"]
+
+    # The exact homepage rule must win over the broader Cursor suffix route.
+    # Remove any stale copy so a re-render cannot duplicate it.
+    cleaned = [rule for rule in cleaned if rule != CURSOR_WEB_RULE]
+    suffix_index = next(
+        (
+            index
+            for index, rule in enumerate(cleaned)
+            if rule.startswith("DOMAIN-SUFFIX,") and rule.endswith(",CURSOR")
+        ),
+        len(cleaned),
+    )
+    cleaned.insert(suffix_index, CURSOR_WEB_RULE)
     document["rules"] = cleaned
 
 
@@ -669,6 +864,7 @@ _FIRST_MATCH_EXPECTATIONS = {
     "fxg.jinritemai.com": JINRITEMAI_RULE,
     "agentn.global.api5.cursor.sh": CURSOR_EXACT_RULES[0],
     "api5.cursor.sh": CURSOR_EXACT_RULES[1],
+    "cursor.com": CURSOR_WEB_RULE,
     "api2.cursor.sh": "DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP",
     "api.origin.cursor.com": "DOMAIN,api.origin.cursor.com,GROKBOT-ORIGIN",
 }
@@ -705,6 +901,7 @@ EXACT_DOMAINS = frozenset(
         "api5.cursor.sh",
         "agentn.global.api5.cursor.sh",
         "api.chatgpt.com",
+        "cursor.com",
     }
 )
 
@@ -803,6 +1000,11 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
             )
             if value == "api.chatgpt.com":
                 require(target == "GPT", f"rules[{index}] api.chatgpt.com must route GPT")
+            if value == "cursor.com":
+                require(
+                    target == CURSOR_WEB_GROUP,
+                    f"rules[{index}] cursor.com must route {CURSOR_WEB_GROUP}",
+                )
         elif head == "DOMAIN-SUFFIX":
             for protected_domain, protected_target in _PROTECTED_SUFFIX_TARGETS.items():
                 overlaps = (value == protected_domain or value.endswith("." + protected_domain)
@@ -896,9 +1098,17 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         "the rendered config must never disable certificate verification",
     )
     for provider_name, payload in (document.get("proxy-providers") or {}).items():
+        expected_override: dict[str, Any] = {"skip-cert-verify": False}
+        suffix = dict(CURSOR_WEB_PROVIDERS).get(provider_name)
+        if provider_name == CURSOR_AGENTN_VALID_PROVIDER:
+            suffix = CURSOR_AGENTN_VALID_SUFFIX
+        if suffix is not None:
+            # An optional file provider may only add the collision-free name
+            # suffix; certificate verification stays forced on.
+            expected_override = {"skip-cert-verify": False, "additional-suffix": suffix}
         require(
             isinstance(payload, dict)
-            and payload.get("override") == {"skip-cert-verify": False},
+            and payload.get("override") == expected_override,
             f"provider {provider_name} must force certificate verification "
             "(override.skip-cert-verify: false)",
         )
@@ -1064,7 +1274,9 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         PROVIDER_NAME,
         VALID_PROVIDER_NAME,
         "source1-local",
+        CURSOR_AGENTN_VALID_PROVIDER,
         *cursor_provider_names(),
+        *cursor_web_provider_names(),
     }
     allowed_provider_types = {"http", "file"}
     declared = document.get("proxy-providers") or {}
@@ -1120,6 +1332,23 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
             require(
                 provider_name in declared,
                 f"{name} draws from an undeclared provider {provider_name!r}",
+            )
+    # The optional AgentN valid-node pool exists exactly when it is enabled and
+    # may only feed the three CURSOR-AGENTN regional leaves.
+    require(
+        (CURSOR_AGENTN_VALID_PROVIDER in declared) == valid_nodes,
+        f"{CURSOR_AGENTN_VALID_PROVIDER} must be declared exactly when valid nodes are enabled",
+    )
+    agentn_valid_leaves = {
+        f"{CURSOR_AGENTN_GROUP}-US",
+        f"{CURSOR_AGENTN_GROUP}-JP",
+        f"{CURSOR_AGENTN_GROUP}-OTHER",
+    }
+    for name, group in groups.items():
+        if CURSOR_AGENTN_VALID_PROVIDER in (group.get("use") or []):
+            require(
+                name in agentn_valid_leaves,
+                f"{CURSOR_AGENTN_VALID_PROVIDER} may only feed the {CURSOR_AGENTN_GROUP} regional leaves",
             )
     supplement = document["proxy-providers"].get("source1-local")
     if supplement is not None:
@@ -1183,6 +1412,20 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         require(group.get("url") == url, f"{name} probe URL drifted")
         require(group.get("expected-status") == status, f"{name} probe status drifted")
         require(group.get("empty-fallback") == "REJECT", f"{name} must reject an empty pool")
+        if name == CURSOR_AGENTN_GROUP and valid_nodes:
+            require(
+                group.get("interval") == CURSOR_AGENTN_PROBE_INTERVAL,
+                f"{name} probe interval must be {CURSOR_AGENTN_PROBE_INTERVAL} "
+                "when the valid pool is attached",
+            )
+            require(group.get("timeout") == 8000, f"{name} probe timeout must be 8000")
+            require(group.get("lazy") is False, f"{name} probe must not be lazy")
+        else:
+            for key in ("interval", "timeout", "lazy"):
+                require(key not in group, f"{name} must not carry a group-level {key}")
+        expected_leaf_use = [provider_name]
+        if name == CURSOR_AGENTN_GROUP and valid_nodes:
+            expected_leaf_use.append(CURSOR_AGENTN_VALID_PROVIDER)
         for leaf, region in zip(leaves, ("US", "JP", "OTHER")):
             leaf_group = groups.get(leaf)
             require(isinstance(leaf_group, dict), f"missing hidden regional leaf {leaf}")
@@ -1194,7 +1437,7 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
             require(leaf_group.get("timeout") == 8000, f"{leaf} probe timeout drifted")
             require(leaf_group.get("lazy") is False, f"{leaf} probe lazy drifted")
             require(leaf_group.get("max-failed-times") == 3, f"{leaf} max-failed-times drifted")
-            require(leaf_group.get("use") == [provider_name], f"{leaf} must use only {provider_name}")
+            require(leaf_group.get("use") == expected_leaf_use, f"{leaf} must use {expected_leaf_use}")
             require(leaf_group.get("proxies") == [FAIL_CLOSED_MEMBER], f"{leaf} must lead with REJECT")
             require(leaf_group.get("empty-fallback") == "REJECT", f"{leaf} must reject an empty pool")
             expected_filter = REGION_FILTERS[region] if region != "OTHER" else CURSOR_OTHER_FILTER
@@ -1238,6 +1481,60 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         )
         require(probe.get("timeout") == 8000, f"{provider_name} probe timeout must be 8000")
         require(probe.get("lazy") is False, f"{provider_name} probe must not be lazy")
+        if name == CURSOR_AGENTN_GROUP and valid_nodes:
+            agentn_valid = declared.get(CURSOR_AGENTN_VALID_PROVIDER)
+            require(
+                isinstance(agentn_valid, dict),
+                f"missing file provider '{CURSOR_AGENTN_VALID_PROVIDER}'",
+            )
+            require(
+                agentn_valid.get("type") == "file",
+                f"{CURSOR_AGENTN_VALID_PROVIDER} must be a file provider",
+            )
+            require(
+                agentn_valid.get("path") == VALID_PROVIDER_PATH,
+                f"{CURSOR_AGENTN_VALID_PROVIDER} path must be {VALID_PROVIDER_PATH}",
+            )
+            require(
+                agentn_valid.get("interval") == PROVIDER_HEALTHCHECK_INTERVAL,
+                f"{CURSOR_AGENTN_VALID_PROVIDER} polls every "
+                f"{PROVIDER_HEALTHCHECK_INTERVAL} seconds",
+            )
+            require(
+                agentn_valid.get("override")
+                == {
+                    "skip-cert-verify": False,
+                    "additional-suffix": CURSOR_AGENTN_VALID_SUFFIX,
+                },
+                f"{CURSOR_AGENTN_VALID_PROVIDER} must force certificate verification "
+                "and rename its members",
+            )
+            agentn_probe = agentn_valid.get("health-check") or {}
+            require(
+                agentn_probe.get("enable") is True,
+                f"{CURSOR_AGENTN_VALID_PROVIDER} health-check must be enabled",
+            )
+            require(
+                agentn_probe.get("url") == url,
+                f"{CURSOR_AGENTN_VALID_PROVIDER} probe url must be {url}",
+            )
+            require(
+                str(agentn_probe.get("expected-status")) == str(status),
+                f"{CURSOR_AGENTN_VALID_PROVIDER} expected-status must be {status}",
+            )
+            require(
+                agentn_probe.get("interval") == PROVIDER_HEALTHCHECK_INTERVAL,
+                f"{CURSOR_AGENTN_VALID_PROVIDER} probe interval must be "
+                f"{PROVIDER_HEALTHCHECK_INTERVAL}",
+            )
+            require(
+                agentn_probe.get("timeout") == 8000,
+                f"{CURSOR_AGENTN_VALID_PROVIDER} probe timeout must be 8000",
+            )
+            require(
+                agentn_probe.get("lazy") is False,
+                f"{CURSOR_AGENTN_VALID_PROVIDER} probe must not be lazy",
+            )
     require(
         len(set(cursor_paths.values())) == len(cursor_paths),
         "each cursor provider needs its own cache file",
@@ -1246,6 +1543,100 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         str(provider.get("path")) not in set(cursor_paths.values()),
         "a cursor provider must not share the subscription provider's cache file",
     )
+
+    # ---- CURSOR-WEB: exact cursor.com homepage fallback -----------------
+    # Only DOMAIN,cursor.com uses this pool; every other host keeps CURSOR.
+    web_url, web_status, _web_probe = CURSOR_PROBES["CURSOR"]
+    declared_web = {name for name, _suffix in CURSOR_WEB_PROVIDERS if name in declared}
+    expected_web = set()
+    if VALID_PROVIDER_NAME in declared:
+        expected_web.add(CURSOR_WEB_VALID_PROVIDER)
+    if "source1-local" in declared:
+        expected_web.add(CURSOR_WEB_SOURCE1_PROVIDER)
+    require(
+        declared_web == expected_web,
+        "cursor-web providers must exist exactly when their base pools are declared",
+    )
+    web_use = cursor_web_leaf_use(
+        valid_nodes=VALID_PROVIDER_NAME in declared,
+        source1_supplement="source1-local" in declared,
+    )
+    web_group = groups.get(CURSOR_WEB_GROUP)
+    require(isinstance(web_group, dict), f"missing proxy group {CURSOR_WEB_GROUP}")
+    require(web_group.get("type") == "fallback", f"{CURSOR_WEB_GROUP} must be fallback")
+    require(
+        web_group.get("proxies") == [FAIL_CLOSED_MEMBER, *CURSOR_WEB_LEAVES],
+        f"{CURSOR_WEB_GROUP} must begin with REJECT and list US -> JP -> OTHER leaves",
+    )
+    require(
+        "DIRECT" not in (web_group.get("proxies") or []),
+        f"{CURSOR_WEB_GROUP} must never contain DIRECT",
+    )
+    require("use" not in web_group, f"{CURSOR_WEB_GROUP} must not expose raw provider nodes")
+    require("filter" not in web_group, f"{CURSOR_WEB_GROUP} must not carry a group-level filter")
+    require(web_group.get("url") == web_url, f"{CURSOR_WEB_GROUP} probe URL drifted")
+    require(web_group.get("expected-status") == web_status, f"{CURSOR_WEB_GROUP} probe status drifted")
+    require(
+        web_group.get("interval") == CURSOR_WEB_PROBE_INTERVAL,
+        f"{CURSOR_WEB_GROUP} probe interval must be {CURSOR_WEB_PROBE_INTERVAL}",
+    )
+    require(web_group.get("timeout") == 8000, f"{CURSOR_WEB_GROUP} probe timeout must be 8000")
+    require(web_group.get("lazy") is False, f"{CURSOR_WEB_GROUP} probe must not be lazy")
+    require(
+        web_group.get("max-failed-times") == 3,
+        f"{CURSOR_WEB_GROUP} max-failed-times must be 3",
+    )
+    require(web_group.get("empty-fallback") == "REJECT", f"{CURSOR_WEB_GROUP} must reject an empty pool")
+    for leaf, region in zip(CURSOR_WEB_LEAVES, ("US", "JP", "OTHER")):
+        leaf_group = groups.get(leaf)
+        require(isinstance(leaf_group, dict), f"missing hidden regional leaf {leaf}")
+        require(leaf_group.get("type") == "fallback", f"{leaf} must be fallback")
+        require(leaf_group.get("hidden") is True, f"{leaf} must be hidden")
+        require(leaf_group.get("url") == web_url, f"{leaf} probe URL drifted")
+        require(leaf_group.get("expected-status") == web_status, f"{leaf} probe status drifted")
+        require(leaf_group.get("interval") == 300, f"{leaf} probe interval drifted")
+        require(leaf_group.get("timeout") == 8000, f"{leaf} probe timeout drifted")
+        require(leaf_group.get("lazy") is False, f"{leaf} probe lazy drifted")
+        require(leaf_group.get("max-failed-times") == 3, f"{leaf} max-failed-times drifted")
+        require(leaf_group.get("use") == web_use, f"{leaf} must use {web_use}")
+        require(leaf_group.get("proxies") == [FAIL_CLOSED_MEMBER], f"{leaf} must lead with REJECT")
+        require(leaf_group.get("empty-fallback") == "REJECT", f"{leaf} must reject an empty pool")
+        expected_filter = REGION_FILTERS[region] if region != "OTHER" else CURSOR_OTHER_FILTER
+        require(leaf_group.get("filter") == expected_filter, f"{leaf} region filter drifted")
+        if region == "OTHER":
+            require(leaf_group.get("exclude-filter") == CURSOR_OTHER_EXCLUDE, f"{leaf} must exclude US and JP")
+        else:
+            require("exclude-filter" not in leaf_group, f"{leaf} must not exclude another region")
+
+    web_provider_paths = {CURSOR_WEB_VALID_PROVIDER: VALID_PROVIDER_PATH}
+    if "source1-local" in declared:
+        web_provider_paths[CURSOR_WEB_SOURCE1_PROVIDER] = str(
+            (declared.get("source1-local") or {}).get("path") or ""
+        )
+    for provider_name, _suffix in CURSOR_WEB_PROVIDERS:
+        if provider_name not in declared_web:
+            continue
+        payload = declared.get(provider_name)
+        require(isinstance(payload, dict), f"missing cursor-web provider '{provider_name}'")
+        require(payload.get("type") == "file", f"{provider_name} must be a file provider")
+        require(
+            payload.get("path") == web_provider_paths[provider_name],
+            f"{provider_name} must reference the existing base pool file",
+        )
+        require(
+            payload.get("interval") == PROVIDER_HEALTHCHECK_INTERVAL,
+            f"{provider_name} polls every {PROVIDER_HEALTHCHECK_INTERVAL} seconds",
+        )
+        probe = payload.get("health-check") or {}
+        require(probe.get("enable") is True, f"{provider_name} health-check must be enabled")
+        require(probe.get("url") == web_url, f"{provider_name} probe url must be {web_url}")
+        require(
+            str(probe.get("expected-status")) == str(web_status),
+            f"{provider_name} expected-status must be {web_status}",
+        )
+        require(probe.get("timeout") == 8000, f"{provider_name} probe timeout must be 8000")
+        require(probe.get("lazy") is False, f"{provider_name} probe must not be lazy")
+
     require(
         groups["CODEBUDDY"].get("proxies", [None])[0] == "DIRECT",
         "CODEBUDDY must list DIRECT first",
@@ -1309,8 +1700,8 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
                 "assignment mode requires GPT to be a select group (stability entry)")
         require(gpt.get("use") == [VALID_PROVIDER_NAME],
                 f"assignment mode GPT must draw from '{VALID_PROVIDER_NAME}'")
-        require(gpt.get("proxies") == ["AUTO-FOREIGN"],
-                "assignment mode GPT must keep AUTO-FOREIGN as the manual fallback member")
+        require(gpt.get("proxies") == [FAIL_CLOSED_MEMBER],
+                "assignment mode GPT must start on the built-in REJECT fallback")
     else:
         require(gpt.get("type") == "fallback", "GPT must be a fallback group")
         require(gpt.get("proxies") == GPT_MEMBERS, f"GPT must list {GPT_MEMBERS}")
@@ -1383,6 +1774,19 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
     require(
         cursor_exact_index < cursor_rule_index,
         "exact api5 DOMAIN rules must precede the CURSOR suffix/broad rules",
+    )
+
+    # The exact homepage rule sits between the backend exact rules and the
+    # broad Cursor suffix rule.  A second copy, a www variant or a late
+    # position would silently change which hosts use the browser pool.
+    require(rules.count(CURSOR_WEB_RULE) == 1, f"{CURSOR_WEB_RULE} must appear exactly once")
+    web_rule_index = rules.index(CURSOR_WEB_RULE)
+    for rule in ("DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP", "DOMAIN,api.origin.cursor.com,GROKBOT-ORIGIN"):
+        require(rule in rules, f"missing rule {rule}")
+        require(rules.index(rule) < web_rule_index, f"{rule} must precede {CURSOR_WEB_RULE}")
+    require(
+        web_rule_index < cursor_rule_index,
+        f"{CURSOR_WEB_RULE} must precede the CURSOR suffix rules",
     )
 
     gpt_positions = []
@@ -1642,6 +2046,10 @@ __all__ = [
     "CURSOR_PROBES",
     "CURSOR_PROVIDERS",
     "CURSOR_RULES",
+    "CURSOR_WEB_GROUP",
+    "CURSOR_WEB_LEAVES",
+    "CURSOR_WEB_PROBE_INTERVAL",
+    "CURSOR_WEB_RULE",
     "DNS_PORT",
     "FAKE_IP_RANGE",
     "FAIL_CLOSED_MEMBER",
@@ -1674,6 +2082,8 @@ __all__ = [
     "audit",
     "convert_provider",
     "cursor_provider_names",
+    "cursor_web_leaf_use",
+    "cursor_web_provider_names",
     "ensure_geodata",
     "group_specs",
     "load_convert_module",
