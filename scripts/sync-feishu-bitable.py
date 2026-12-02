@@ -3608,8 +3608,8 @@ def upsert_records(client: FeishuClient, table_id: str, records: list[dict],
     * the ONLY deletions are time-driven, never payload-driven:
         - rows nobody refreshed within ``stale_node_minutes`` (default 7
           days) are tombstoned - regardless of which host/source owns them;
-        - independent-path rows (Ninja Desktop / 源1独立 / 源3独立) keep their
-          own shorter freshness window (``independent_stale_minutes``);
+        - Ninja Desktop and 源3独立 rows keep their shorter freshness window
+          (``independent_stale_minutes``). 源1独立 updates daily.
         - an unreadable 同步时间 keeps the row (fail-closed).
     """
     existing = client.list_records(table_id)
@@ -3637,8 +3637,8 @@ def upsert_records(client: FeishuClient, table_id: str, records: list[dict],
         if not rid:
             continue
         label = path_label(fields.get("测速路径"))
-        independent = nodes_table and is_independent_path(label)
-        window_ms = independent_ms if independent else tombstone_ms
+        fast_refresh = nodes_table and is_independent_path(label) and label != "源1独立Mihomo"
+        window_ms = independent_ms if fast_refresh else tombstone_ms
         parsed, _warning = parse_sync_ms(fields.get("同步时间"), now_ms=now_ms)
         if parsed is not None and (now_ms - parsed) > window_ms:
             # independent paths keep their shorter ninja lifecycle; all
@@ -4171,21 +4171,13 @@ def main(argv: list[str] | None = None) -> int:
             if not table_id:
                 raise SyncError("api_error", "missing_table_id:nodes")
             from source3_compatible import ROOT, sync as sync_source3
-            from source1_independent import ROOT as SOURCE1_ROOT, sync as sync_source1
-            # Separate cores/ports and scoped row ownership; both fit the same 10-minute task.
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
-                jobs = []
-                if (SOURCE1_ROOT / "all-nodes.private.yaml").exists():
-                    source1_client = FeishuClient(app_id, app_secret, app_token, log)
-                    jobs.append(workers.submit(sync_source1, source1_client, table_id,
-                                (tables.get("gpt_regions") or {}).get("table_id"), log, globals()))
-                if (ROOT / "nodes.yaml").exists():
-                    jobs.append(workers.submit(sync_source3, client, table_id, log, globals(),
-                                 (tables.get("gpt_regions") or {}).get("table_id")))
-                else:
-                    jobs.append(workers.submit(sync_ninja_nodes, client, table_id, log))
-                for job in jobs:
-                    job.result()
+            # source1 syncs standalone via source1_independent.py (in-memory,
+            # direct Feishu); the legacy fixed-file source1 branch is removed.
+            if (ROOT / "nodes.yaml").exists():
+                sync_source3(client, table_id, log, globals(),
+                             (tables.get("gpt_regions") or {}).get("table_id"))
+            else:
+                sync_ninja_nodes(client, table_id, log)
             return recorder.finish(0, "ok")
 
         if args.dry_run:

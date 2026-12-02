@@ -1,4 +1,5 @@
-"""Source1 exported nodes: isolated GET probes, measured geo, scoped Feishu sync."""
+"""Source1 nodes in memory: isolated GET probes, measured geo, scoped Feishu sync."""
+import argparse
 import concurrent.futures
 import contextlib
 import json
@@ -6,16 +7,48 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
 import yaml
-from source3_compatible import atomic_json, eligible_candidates
+from extract_source1_readonly import EXPECTED_EXE, collect_all_nodes
+from source3_compatible import eligible_candidates
 
-ROOT = Path('C:/mihomo/source1-extraction')
 LABEL = '源1独立Mihomo'
 TARGETS = {'grok': 'https://grok.com/', 'chatgpt': 'https://chatgpt.com/robots.txt',
            'openai': 'https://api.openai.com'}
+
+
+class ConsoleLog:
+    """Console-only logger: source1 keeps no local log or result files."""
+
+    def info(self, message):
+        print(message, flush=True)
+
+    def warn(self, message):
+        print(f'WARN {message}', file=sys.stderr, flush=True)
+
+    def error(self, message):
+        print(f'ERROR {message}', file=sys.stderr, flush=True)
+
+
+def find_core_pid():
+    """Exactly-one installed source1 AtlasCore via read-only CIM query."""
+    script = ("Get-CimInstance Win32_Process -Filter \"Name='AtlasCore_amd64.exe'\" | "
+              "Where-Object { $_.ExecutablePath -eq "
+              f"'{EXPECTED_EXE}' }} | "
+              "Select-Object -ExpandProperty ProcessId")
+    completed = subprocess.run(
+        ['powershell', '-NoProfile', '-Command', script],
+        capture_output=True, text=True, timeout=30,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    pids = [int(line) for line in completed.stdout.split() if line.strip().isdigit()]
+    if completed.returncode != 0 or len(pids) != 1:
+        raise RuntimeError(
+            f'source1_pid_ambiguous count={len(pids)}; keep exactly one source1 '
+            'App running or pass --pid explicitly')
+    return pids[0]
 
 
 def accepted(label, result):
@@ -38,20 +71,20 @@ def ensure_latency_fields(client, table, log, helpers):
          ('延迟口径', helpers['FT_TEXT'], None)], log)
 
 
-def probe(port, index, runtime, helpers):
+def probe(port, helpers):
     result = {}
     for label, url in TARGETS.items():
-        headers = runtime / f'{index}-{label}.headers'
         command = ['curl.exe', '-q', '--silent', '--noproxy', '', '--proxy', f'socks5h://127.0.0.1:{port}',
-                   '--max-time', '8', '-o', 'NUL', '-D', str(headers), '-w', '%{http_code} %{time_total}', url]
+                   '--max-time', '8', '-o', 'NUL', '-D', '-', '-w', '%{http_code} %{time_total}', url]
         try:
             p = subprocess.run(command, capture_output=True, text=True, timeout=10,
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-            parts = p.stdout.split()
-            raw = headers.read_text(errors='replace') if headers.exists() else ''
+            lines = p.stdout.splitlines()
+            parts = lines[-1].split() if lines else []
+            raw = '\n'.join(lines[:-1]).lower()
             result[label] = {'exit': p.returncode, 'status': int(parts[0]) if parts else 0,
                              'ms': max(1, int(float(parts[1])*1000)) if len(parts)>1 else None,
-                             'challenge': 'cf-mitigated: challenge' in raw.lower()}
+                             'challenge': 'cf-mitigated: challenge' in raw}
         except (ValueError, subprocess.TimeoutExpired):
             result[label] = {'exit': -1, 'status': 0, 'ms': None}
     result['region'] = helpers['fetch_geo_via_ninja_socks'](port)
@@ -72,18 +105,24 @@ def measure(nodes, helpers, log):
             ports.append(sock.getsockname()[1])
         controller = ports.pop()
         config = {'allow-lan': False, 'mode': 'rule', 'log-level': 'warning', 'ipv6': False,
+                  'profile': {'store-selected': False, 'store-fake-ip': False},
                   'external-controller': f'127.0.0.1:{controller}', 'tun': {'enable': False},
                   'proxies': nodes, 'rules': ['MATCH,REJECT'],
                   'listeners': [{'name': f's1-{i}', 'type': 'mixed', 'listen': '127.0.0.1',
                                  'port': port, 'proxy': node['name']} for i,(node,port) in enumerate(zip(nodes,ports))]}
-        path = directory/'config.yaml'
-        path.write_text(yaml.safe_dump(config, allow_unicode=True), encoding='utf-8')
+        # Standard Mihomo reads YAML from stdin with `-f -`; no config file on disk.
+        document = yaml.safe_dump(config, allow_unicode=True).encode('utf-8')
         for sock in held:
             sock.close()
         held = []
-        process = subprocess.Popen(['C:/mihomo/mihomo.exe', '-d', str(directory), '-f', str(path)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        process = subprocess.Popen(['C:/mihomo/mihomo.exe', '-d', str(directory), '-f', '-'],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        try:
+            with process.stdin as stream:
+                stream.write(document)
+        finally:
+            process.stdin = None
         for _ in range(60):
             if process.poll() is not None:
                 raise RuntimeError('source1_isolated_core_exited')
@@ -99,8 +138,8 @@ def measure(nodes, helpers, log):
         else:
             raise RuntimeError('source1_core_not_ready')
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-        futures = {executor.submit(probe, port, i, directory, helpers): n['name']
-                   for i,(n,port) in enumerate(zip(nodes,ports))}
+        futures = {executor.submit(probe, port, helpers): n['name']
+                   for n, port in zip(nodes, ports)}
         done, pending = concurrent.futures.wait(futures, timeout=250)
         results = {futures[f]: f.result() for f in done}
         for f in pending:
@@ -139,15 +178,64 @@ def replace_scope(client, table, records, *, table_key, log, upsert):
     return saved
 
 
+def _text(value):
+    if isinstance(value, list):
+        return ''.join(str(item.get('text', '')) if isinstance(item, dict) else str(item)
+                       for item in value).strip()
+    return str(value).strip() if value is not None else ''
+
+
+def _decode_config(value):
+    if isinstance(value, dict):
+        return value
+    text = _text(value)
+    if not text:
+        return None
+    try:
+        decoded = json.loads(text)
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
 def _verify_row(row, want):
     for key in ('同步时间', '实际地区', '存活', 'GPT可用', 'Grok可用', '地区组', '测速目标', '地区检测时间'):
         if key in want and row.get(key) != want[key]:
             raise RuntimeError('source1_readback_mismatch:' + key)
     if '连续通过轮数' in want and int(row.get('连续通过轮数', -1)) != want['连续通过轮数']:
         raise RuntimeError('source1_streak_readback_mismatch')
+    if '节点配置JSON' in want:
+        expected = _decode_config(want['节点配置JSON'])
+        if expected is None or _decode_config(row.get('节点配置JSON')) != expected:
+            raise RuntimeError('source1_config_readback_mismatch')
     for key in ('延迟ms', 'Grok延迟ms', 'chatgpt延迟ms', 'openai延迟ms'):
         if key in want and float(row.get(key, -1)) != float(want[key]):
             raise RuntimeError('source1_delay_readback_mismatch:' + key)
+
+
+def _advance_streaks(nodes, previous_rows, delays):
+    """Streak from previous 表2 rows; increment only when the full config matches."""
+    previous = {}
+    for row in previous_rows:
+        name = _text(row.get('节点名'))
+        config = _decode_config(row.get('节点配置JSON'))
+        if not name or config is None:
+            continue
+        previous.setdefault(name, []).append((config, int(row.get('连续通过轮数') or 0)))
+    streaks, passed = {}, {}
+    for node in nodes:
+        name = node['name']
+        both_ok = bool(delays['chatgpt'].get(name)) and bool(delays['openai'].get(name))
+        passed[name] = both_ok
+        if not both_ok:
+            streaks[name] = 0
+            continue
+        prior = 0
+        for config, count in previous.get(name, []):
+            if config == node:
+                prior = max(prior, count)
+        streaks[name] = prior + 1
+    return streaks, passed
 
 
 def _verify_candidates(region_saved, candidates):
@@ -157,27 +245,24 @@ def _verify_candidates(region_saved, candidates):
         raise RuntimeError('source1_candidates_readback_mismatch')
 
 
-def sync(client, node_table, region_table, log, helpers):
-    nodes = yaml.safe_load((ROOT/'all-nodes.private.yaml').read_text(encoding='utf-8'))['proxies']
+def sync(client, node_table, region_table, log, helpers, nodes):
+    """All nodes in memory: probe, then scoped upsert to 表2/表3. No local data files."""
+    if not node_table or not region_table:
+        raise RuntimeError('missing_table_id')
+    if not nodes:
+        raise RuntimeError('source1_zero_extracted_nodes')
     names = [n['name'] for n in nodes]
-    if not nodes or len(set(names)) != len(names):
+    if len(set(names)) != len(names):
         raise RuntimeError('invalid_source1_export')
     if any(n.get('dialer-proxy') or n.get('server') in ('127.0.0.1','localhost','::1') for n in nodes):
         raise RuntimeError('source1_external_dependency')
+    by_name = {n['name']: n for n in nodes}
     results = measure(nodes, helpers, log)
     stamp = int(time.time()*1000)
-    atomic_json(ROOT/'last-probes.json', {'time_ms': stamp, 'results': results})
     delays = {label: {n: results[n][label]['ms'] if accepted(label, results[n][label]) else None
                      for n in results} for label in TARGETS}
     regions = {n: results.get(n, {}).get('region', '未知') for n in names}
-    history_path = ROOT/'gpt-history.json'
-    history = json.loads(history_path.read_text(encoding='utf-8')) if history_path.exists() else {}
-    if history.get('probe_version') != 'GET-robots-openai-v1':
-        history = {}
-    streaks, passed, history = helpers['advance_gpt_history'](names, delays['chatgpt'], delays['openai'], stamp, history)
-    history['probe_version'] = 'GET-robots-openai-v1'
     classifier = lambda area: helpers['group_from_actual_area'](area, include_japan=True)
-    candidates = eligible_candidates(names, regions, passed, streaks, delays['chatgpt'], classifier, 2)
     pool = [(n,'飞兔') for n in nodes]
     records = helpers['build_node_records'](pool, delays['grok'], TARGETS['grok'], stamp,
                                           regions, delays['chatgpt'], delays['openai'])
@@ -191,18 +276,37 @@ def sync(client, node_table, region_table, log, helpers):
             + ('；Grok验证页' if tests['grok'].get('challenge') else ''))
         if regions[name] != '未知':
             row['地区检测时间'] = stamp
+        if row['存活']:
+            # Tombstone clock refreshes only for a row measured alive this round.
+            row['同步时间'] = stamp
+        else:
+            # Freshly failed: keep the previous last-valid timestamp untouched.
+            row.pop('同步时间', None)
+        # Full node config only when at least one target was accepted this round.
+        if any(delays[label].get(name) for label in TARGETS):
+            row['节点配置JSON'] = json.dumps(by_name[name], ensure_ascii=False, sort_keys=True)
     hold = helpers.get('hold_writer_lock') if helpers else None
     lock_ctx = hold(log) if callable(hold) else contextlib.nullcontext()
     with lock_ctx:
+        # Previous matching 表2 rows, read in memory under the writer lock.
+        previous_rows = [row.get('fields') or {} for row in client.list_records(node_table)
+                         if row.get('fields', {}).get('测速路径') == LABEL]
+        streaks, passed = _advance_streaks(nodes, previous_rows, delays)
+        for record in records:
+            record['fields']['连续通过轮数'] = streaks.get(record['fields']['节点名'], 0)
         helpers['ensure_fields'](client, node_table,
-            [('Grok可用', helpers['FT_CHECKBOX'], None), ('检测说明', helpers['FT_TEXT'], None)], log)
+            [('Grok可用', helpers['FT_CHECKBOX'], None), ('检测说明', helpers['FT_TEXT'], None),
+             ('节点配置JSON', helpers['FT_TEXT'], None),
+             ('连续通过轮数', helpers['FT_NUMBER'], helpers['NUMBER_PROPERTY'])], log)
         ensure_latency_fields(client, node_table, log, helpers)
-        saved = replace_scope(client, node_table, records,
+        replace_scope(client, node_table, records,
                                table_key='nodes', log=log,
                                upsert=helpers['upsert_records'])
         helpers['ensure_fields'](client, region_table,
             [('测速路径', helpers['FT_TEXT'], None), ('地区组', helpers['FT_SINGLE_SELECT'],
              {'options': [{'name': n} for n in ('美国','新加坡','日本')]})], log)
+        candidates = eligible_candidates(names, regions, passed, streaks,
+                                         delays['chatgpt'], classifier, 2)
         region_records = helpers['build_region_records'](pool, delays['chatgpt'], {}, stamp, regions, passed, streaks, include_japan=True)
         for record in region_records:
             record['fields']['测速路径'] = LABEL
@@ -211,27 +315,31 @@ def sync(client, node_table, region_table, log, helpers):
                                      table_key='gpt_regions', log=log,
                                      upsert=helpers['upsert_records'])
         _verify_candidates(region_saved, candidates)
-    atomic_json(history_path, history)
-    by_name = {n['name']: n for n in nodes}
-    candidate_file = ROOT/'gpt-candidates.private.yaml'
-    tmp = candidate_file.with_suffix('.tmp')
-    tmp.write_text(yaml.safe_dump({'proxies': [by_name[n] for n in candidates]}, allow_unicode=True), encoding='utf-8')
-    tmp.replace(candidate_file)
-    report = {'path': LABEL, 'nodes': len(saved), 'alive': sum(bool(r['存活']) for r in saved),
-              'grok': sum(bool(r['Grok可用']) for r in saved), 'regions': sum(r['实际地区']!='未知' for r in saved),
+    # Counts cover only the current payload, never lingering rows from other rounds.
+    report = {'path': LABEL, 'nodes': len(records), 'probed': len(results),
+              'alive': sum(bool(r['fields']['存活']) for r in records),
+              'grok': sum(bool(r['fields']['Grok可用']) for r in records),
+              'regions': sum(r['fields']['实际地区']!='未知' for r in records),
               'chatgpt': sum(bool(v) for v in delays['chatgpt'].values()), 'openai': sum(bool(v) for v in delays['openai'].values()),
               'candidates': candidates, 'candidate_regions': {n:classifier(regions[n]) for n in candidates},
               'sync_ms':stamp, 'readback_verified':True}
-    atomic_json(ROOT/'last-sync.json', report)
     log.info('source1 independent readback ' + json.dumps(report, ensure_ascii=False))
-    print(json.dumps(report, ensure_ascii=False))
+    return report
 
 
 if __name__ == '__main__':
     import runpy
     h = runpy.run_path(str(Path(__file__).with_name('sync-feishu-bitable.py')))
-    args = h['parse_args']([])
-    log = h['Logger'](h['portable_path']('C:/mihomo/logs/source1-independent.log'))
+    defaults = h['parse_args']([])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--pid', type=int,
+                        help='source1 AtlasCore PID; auto-discovered via CIM when omitted')
+    parser.add_argument('--env-file', default=defaults.env_file)
+    parser.add_argument('--app-token', default=defaults.app_token)
+    parser.add_argument('--state-file', default=defaults.state_file)
+    args = parser.parse_args()
+    log = ConsoleLog()
+    pid = args.pid if args.pid else find_core_pid()
     # Shared writer mutex is hold_writer_lock inside sync(), which uses
     # writer_mutex_name() / SYNC_MUTEX_NAME. Probes run unlocked.
     env = h['read_env_file'](args.env_file)
@@ -244,4 +352,6 @@ if __name__ == '__main__':
         raise SystemExit('app_token_missing: FEISHU_BITABLE_APP_TOKEN (--app-token > env > --env-file)')
     client = h['FeishuClient'](app_id, app_secret, app_token, log)
     tables = h['load_state'](args.state_file)['tables']
-    sync(client, tables['nodes']['table_id'], tables['gpt_regions']['table_id'], log, h)
+    nodes = collect_all_nodes(pid).get('nodes') or []
+    sync(client, (tables.get('nodes') or {}).get('table_id'),
+         (tables.get('gpt_regions') or {}).get('table_id'), log, h, nodes)

@@ -68,3 +68,21 @@ def test_candidates_readback_fails_when_candidate_row_missing():
              {'节点名': 'cand', 'GPT可用': False}]
     with pytest.raises(RuntimeError, match='source1_candidates_readback_mismatch'):
         s1._verify_candidates(saved, ['cand'])
+
+
+def test_config_readback_rejects_same_name_with_old_config():
+    current = {'节点配置JSON': '{"name":"client","server":"current.invalid"}'}
+    s1._verify_row({'节点配置JSON': [{'text': current['节点配置JSON']}]}, current)
+    with pytest.raises(RuntimeError, match='source1_config_readback_mismatch'):
+        s1._verify_row({'节点配置JSON': '{"name":"client","server":"old.invalid"}'}, current)
+
+
+def test_streak_is_carried_over_only_for_the_same_current_config():
+    node = {'name': 'client', 'server': 'current.invalid'}
+    delays = {'chatgpt': {'client': 10}, 'openai': {'client': 20}}
+    previous = [{'节点名': 'client', '节点配置JSON': node, '连续通过轮数': 2}]
+    assert s1._advance_streaks([node], previous, delays) == ({'client': 3}, {'client': True})
+    changed = {**node, 'server': 'changed.invalid'}
+    assert s1._advance_streaks([changed], previous, delays) == ({'client': 1}, {'client': True})
+    delays['openai'] = {}
+    assert s1._advance_streaks([node], previous, delays) == ({'client': 0}, {'client': False})

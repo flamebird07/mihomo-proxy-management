@@ -1,30 +1,30 @@
 # 源1独立测速与飞书同步
 
-输入是 `C:\mihomo\source1-extraction\all-nodes.private.yaml`，为用户授权导出的节点快照。
-运行时不依赖源1桌面App，不读取AtlasCore内存，不操作主GPT或源3选择器。
+输入是正在运行的源1 AtlasCore 进程内存（管理员终端只读扫描，授权范围内）。不落任何节点快照文件：`collect_all_nodes(pid)` 以 `persist=False` 把全部完整节点留在内存返回。不读取本地节点文件，不操作主GPT或源3选择器。
 
 `scripts/source1_independent.py` 创建临时标准Mihomo，35个节点分别绑定本机独立端口。
 四个并发工作线程逐节点执行GET：Grok首页、ChatGPT robots.txt、OpenAI根地址，随后经过同一节点获取实际出口地区。
 HTTP状态与传输结果共同判定，不把403验证页或“正延迟”当成成功。
 OpenAI根地址421仅沿用现有网络可达探测口径，不代表模型调用成功。
 
-飞书表2和表3分别以“源1独立Mihomo”作为写入范围，保留其他路径。
+飞书表2和表3分别以“源1独立Mihomo”作为写入范围，保留其他路径，仅upsert不删除。
 表2“存活”表示至少一个目标通过；“Grok可用”独立记录，检测说明显示各目标HTTP状态及验证页。
 “延迟ms”与存活使用同一口径：成功目标中的最小GET请求耗时，全部失败才为-1。
 “Grok延迟ms”“chatgpt延迟ms”“openai延迟ms”保留每个目标的独立耗时；“延迟口径”说明这一含义。
+表2新增“节点配置JSON”和“连续通过轮数”。至少通过一个目标的节点会写入完整配置，并逐条回读核对。检测失败的节点标记为未存活，沿用上次有效时间。
+连续通过轮数取自上一轮表2记录。相同配置连续通过时递增，配置变化后从新一轮计数，检测失败时归零。
 未知地区不使用节点名称猜测；未完成探测明确标注预算限制。
 表3仅展示实际美国、新加坡、日本出口；GPT可用须ChatGPT和OpenAI本轮通过且连续至少两轮。
-通过的候选按美国、新加坡、日本排序，输出至私有文件gpt-candidates.private.yaml。
-不重载主配置、不切换当前源3；此阶段发布候选表与候选文件，不将主入口切换到源1。
+通过候选按美国、新加坡、日本排序，仅出现在stdout汇总（candidates字段），不再写gpt-candidates.private.yaml。
+不重载主配置、不切换当前源3；此阶段发布候选表，不将主入口切换到源1。
 
 每10分钟既有任务MihomoNinjaGrokFeishuSync继续运行原入口 `sync-feishu-bitable.py --ninja-only`。
-该入口现在并行执行源3与源1，各用独立内核、端口、客户端、历史和结果文件；共享原互斥锁避免同轮重入。
-普通订阅同步保留源1独立路径记录，避免后续覆盖。
+该入口负责源3与Ninja桌面。源1由独立任务 `MihomoWmsxwdFeishuSync` 每天北京时间13:30运行 `scripts/source1_independent.py`。任务使用当前登录用户的管理员权限定位 wmsxwd 进程，App 关闭或提取失败时当轮退出。源1节点沿用飞书通用的清理期限，默认7天。
 
-手动仅跑源1：`python scripts/source1_independent.py`，使用同一互斥锁。
-结果文件：last-probes.json、last-sync.json、gpt-history.json。
-每轮写入后回读核验名称、节点数、状态、实际地区、候选、连续轮数和更新时间。
-节点凭据未来被服务商更换时需更新导出快照，10分钟测速不会自动更新订阅凭据。
+手动运行源1：`scripts/run-source1-readonly-extract.ps1`（管理员终端）。默认与 `-All` 都是直连飞书的内存同步，标准入口不写任何本地数据；`-Diagnostics -SampleRegion US` 保留旧的单节点只读诊断（写提取目录）。拒绝自动提权；Windows 拒绝访问时按提示用管理员终端重跑。
+无本地结果文件；last-probes.json、last-sync.json、gpt-history.json、候选文件均不再产出。stdout是唯一输出（汇总计数仅覆盖本轮payload，不打印节点配置）。
+每轮写入后回读核验名称、节点数、状态、实际地区、候选、连续轮数和节点配置（解码比对）。
+节点凭据由服务商更换后，下一轮内存提取会自动取到新配置；无需维护快照文件。
 
 ## 2026-11-04验收
 

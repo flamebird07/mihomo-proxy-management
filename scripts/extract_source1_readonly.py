@@ -107,7 +107,7 @@ def decrypt_frame_candidates(data, key, magic, diagnostics):
     return None
 
 
-def collect(pid, max_seconds=180):
+def collect(pid, max_seconds=180, *, persist=True):
     k = ctypes.WinDLL('kernel32', use_last_error=True)
     k.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
     k.OpenProcess.restype = w.HANDLE
@@ -185,23 +185,39 @@ def collect(pid, max_seconds=180):
                     found = decrypt_frame_candidates(data, key, magic, diagnostics)
                 if found:
                     node, count = found
-                    OUTPUT.mkdir(parents=True, exist_ok=True)
-                    filename = ('all-nodes.private.yaml' if EXPORT_ALL else
-                                'single-node.private.yaml' if PREFERRED_REGION == '美国' else
-                                f'single-node-{PREFERRED_REGION}.private.yaml')
-                    target = OUTPUT / filename
                     exported = node if EXPORT_ALL else [node]
-                    with target.open('x', encoding='utf-8') as stream:
-                        yaml.safe_dump({'proxies': exported}, stream, allow_unicode=True, sort_keys=False)
-                    return {'exported': len(exported), 'observed_complete_nodes': count,
-                            'types': sorted({n['type'] for n in exported}),
-                            'path': str(target), 'scanned_mb': scanned // 1024**2,
-                            'diagnostics': diagnostics}
+                    result = {'exported': len(exported), 'observed_complete_nodes': count,
+                              'types': sorted({n['type'] for n in exported}),
+                              'scanned_mb': scanned // 1024**2,
+                              'diagnostics': diagnostics}
+                    if persist:
+                        OUTPUT.mkdir(parents=True, exist_ok=True)
+                        filename = ('all-nodes.private.yaml' if EXPORT_ALL else
+                                    'single-node.private.yaml' if PREFERRED_REGION == '美国' else
+                                    f'single-node-{PREFERRED_REGION}.private.yaml')
+                        target = OUTPUT / filename
+                        with target.open('x', encoding='utf-8') as stream:
+                            yaml.safe_dump({'proxies': exported}, stream, allow_unicode=True, sort_keys=False)
+                        result['path'] = str(target)
+                    else:
+                        result['nodes'] = exported
+                    return result
                 overlap = data[-1024 * 1024:]
         return {'exported': 0, 'reason': 'no complete client node recovered from YAML/JSON/ATLS frames',
                 'scanned_mb': scanned // 1024**2, 'diagnostics': diagnostics}
     finally:
         k.CloseHandle(handle)
+
+
+def collect_all_nodes(pid, max_seconds=180):
+    """Return every complete selected node in memory; never write extraction files."""
+    global EXPORT_ALL
+    previous = EXPORT_ALL
+    EXPORT_ALL = True
+    try:
+        return collect(pid, max_seconds, persist=False)
+    finally:
+        EXPORT_ALL = previous
 
 
 def main():
@@ -218,8 +234,10 @@ def main():
     except Exception as exc:
         result = {'exported': 0, 'error': type(exc).__name__, 'detail': str(exc)}
     OUTPUT.mkdir(parents=True, exist_ok=True)
-    (OUTPUT / 'readonly-extraction-result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
-    print(json.dumps(result, ensure_ascii=False))
+    printable = {key: value for key, value in result.items() if key != 'nodes'}
+    (OUTPUT / 'readonly-extraction-result.json').write_text(
+        json.dumps(printable, ensure_ascii=False, indent=2), encoding='utf-8')
+    print(json.dumps(printable, ensure_ascii=False))
 
 
 if __name__ == '__main__':

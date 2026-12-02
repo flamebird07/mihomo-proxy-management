@@ -137,6 +137,15 @@ class UpsertDisciplineTests(unittest.TestCase):
         client, counts = self.upsert(rows, [])
         self.assertEqual(counts["deleted"], 1, "independent rows age on their own clock")
 
+    def test_daily_source1_rows_survive_until_the_next_refresh(self):
+        rows = [
+            _row("s1", "current", "飞兔", path="源1独立Mihomo", age_ms=DAY_MS),
+            _row("s3", "expired", "CoffeeCloud", path="源3独立兼容内核", age_ms=DAY_MS),
+        ]
+        client, counts = self.upsert(rows, [])
+        self.assertEqual(counts["deleted"], 1)
+        self.assertEqual([row["record_id"] for row in client.rows], ["s1"])
+
     def test_independent_path_rows_match_their_own_upsert(self):
         """Regression: independent-path rows were excluded from the match
         index, so every ninja/source1/source3 round appended a duplicate
