@@ -54,7 +54,7 @@ macOS 可读取其中的完整「节点配置JSON」，在本机隔离内核复�
 | 渲染器 | `install.ps1`（模板原样） | `config.py`（叠加覆盖：GPT/US-FAST/GROKBOT 审计形、fake-ip 198.19/16、provider interval 秒化、source1-local/nextin 补充、**valid_nodes 分配模式**） |
 | 切换 | — | `mpm-switch`（osascript 密码框、Always On VPN 预检、失败回滚） |
 | GPT 组管理 | 30 分钟链里 proxy-auto-switch（GPT+MUSE+US-FAST 三组） | node-pipeline 刷新 `node-valid` 后对 GPT 做组级 trace 测速；隔离验证实际出口和 ChatGPT 主页，按美国 → 新加坡 → 日本取同级延迟最低的合格节点，切换后读回确认 |
-| 本地节点补充 | App 通道（AtlasCore/Ninja/西瓜进程内存/DPAPI 缓存） | `--supplement-yaml`：`providers/nextin.yaml` + `providers/supplements/*.yaml`（任意来源文件丢入即入库总表） |
+| 本地节点补充 | App 通道（AtlasCore/Ninja/西瓜进程内存/DPAPI 缓存） | `--supplement-yaml`：`providers/nextin.yaml` + `providers/supplements/*.yaml`（仅显式导入，定时任务不上传本地文件） |
 
 ## 5. 多机共存语义（Windows + Mac 同时跑）+ 写入纪律裁定
 
@@ -63,7 +63,8 @@ macOS 可读取其中的完整「节点配置JSON」，在本机隔离内核复�
 1. **抓取侧（node_provider collect、sync 链的表写入）只有追加和更新，没有删除能力**。
    写入 = upsert：按行身份匹配（表2/表3：测速路径+来源+节点名；表1：源名称；总表：来源+节点名），
    命中→更新该行字段；未命中→新增。载荷差异永不触发删除——一台机器的轮次绝不可能删掉
-   另一台机器（或自己）的任何来源行。
+   另一台机器（或自己）的任何来源行。总表源 1 在 Windows 和 macOS 上均只新增；
+   已有配置去重，同名且配置不同的新节点另起名称，既有行不覆盖。
 2. **测速/自动切换侧（node_ops、sync 链测速半边）纯读节点身份，只写测量列**：
    速率（延迟ms）、实际地区、可不可用（存活/GPT可用/连续轮数）。
 3. **同步时间 = 时间墓碑时钟，语义是"最后一次测出有效速率的时刻"**（按小时累计）。

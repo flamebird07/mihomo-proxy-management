@@ -13,6 +13,8 @@ import time
 import urllib.request
 import yaml
 from extract_source1_readonly import EXPECTED_EXE, collect_all_nodes
+from node_provider import collect as provider_collect, feishu as provider_feishu, schema
+from node_provider.runner import DEFAULT_APP_TOKEN as DEFAULT_SHARED_APP_TOKEN
 from source3_compatible import eligible_candidates
 
 LABEL = '源1独立Mihomo'
@@ -245,10 +247,7 @@ def _verify_candidates(region_saved, candidates):
         raise RuntimeError('source1_candidates_readback_mismatch')
 
 
-def sync(client, node_table, region_table, log, helpers, nodes):
-    """All nodes in memory: probe, then scoped upsert to 表2/表3. No local data files."""
-    if not node_table or not region_table:
-        raise RuntimeError('missing_table_id')
+def validate_nodes(nodes):
     if not nodes:
         raise RuntimeError('source1_zero_extracted_nodes')
     names = [n['name'] for n in nodes]
@@ -256,6 +255,40 @@ def sync(client, node_table, region_table, log, helpers, nodes):
         raise RuntimeError('invalid_source1_export')
     if any(n.get('dialer-proxy') or n.get('server') in ('127.0.0.1','localhost','::1') for n in nodes):
         raise RuntimeError('source1_external_dependency')
+
+
+def publish_shared_nodes(client, nodes, log):
+    """Publish Windows source1 to the table consumed by the node pipeline."""
+    validate_nodes(nodes)
+    source_number = 1
+    source = schema.SOURCE_BY_INDEX[source_number]
+    stamp = provider_collect.now_ms()
+    collected = [provider_collect.CollectedNode(node, source, source_number) for node in nodes]
+    records = provider_collect.build_records(collected, stamp)
+    for record in records:
+        fields = record['fields']
+        # The shared node_ops job owns probe results and existing freshness.
+        record['fields'] = {key: fields[key] for key in schema.NODES_IDENTITY_FIELDS}
+
+    table_id = provider_feishu.ensure_table(client, schema.NODES_TABLE, log.info)['table_id']
+    provider_feishu.append_source1_rows(client, table_id, records, log.info)
+
+    expected = {provider_feishu.node_config_key(record['fields']) for record in records}
+    fields = [row.get('fields') or {} for row in client.list_records(table_id)]
+    shared = {provider_feishu.node_config_key(row) for row in fields
+              if _text(row.get('来源')) == source and _text(row.get('节点名'))}
+    verified = len(expected & shared)
+    if verified != len(expected):
+        raise RuntimeError(f'source1_shared_readback_mismatch expected={len(expected)} verified={verified}')
+    log.info(f'source1 shared table readback verified nodes={verified}')
+
+
+def sync(client, node_table, region_table, log, helpers, nodes):
+    """All nodes in memory: probe, then scoped upsert to 表2/表3. No local data files."""
+    if not node_table or not region_table:
+        raise RuntimeError('missing_table_id')
+    validate_nodes(nodes)
+    names = [n['name'] for n in nodes]
     by_name = {n['name']: n for n in nodes}
     results = measure(nodes, helpers, log)
     stamp = int(time.time()*1000)
@@ -339,7 +372,6 @@ if __name__ == '__main__':
     parser.add_argument('--state-file', default=defaults.state_file)
     args = parser.parse_args()
     log = ConsoleLog()
-    pid = args.pid if args.pid else find_core_pid()
     # Shared writer mutex is hold_writer_lock inside sync(), which uses
     # writer_mutex_name() / SYNC_MUTEX_NAME. Probes run unlocked.
     env = h['read_env_file'](args.env_file)
@@ -350,8 +382,15 @@ if __name__ == '__main__':
     app_token = h['resolve_app_token'](args.app_token, env)
     if not app_token:
         raise SystemExit('app_token_missing: FEISHU_BITABLE_APP_TOKEN (--app-token > env > --env-file)')
-    client = h['FeishuClient'](app_id, app_secret, app_token, log)
-    tables = h['load_state'](args.state_file)['tables']
+    pid = args.pid if args.pid else find_core_pid()
     nodes = collect_all_nodes(pid).get('nodes') or []
+    shared_app_token = args.app_token or DEFAULT_SHARED_APP_TOKEN
+    shared_client = provider_feishu.FeishuClient(app_id, app_secret, shared_app_token)
+    try:
+        publish_shared_nodes(shared_client, nodes, log)
+    except provider_feishu.FeishuError as exc:
+        raise SystemExit(f'source1_shared_publish_failed class={exc.kind}') from None
+    client = h['FeishuClient'](app_id, app_secret, app_token, log)
+    tables = h['load_state'](args.state_file).get('tables') or {}
     sync(client, (tables.get('nodes') or {}).get('table_id'),
          (tables.get('gpt_regions') or {}).get('table_id'), log, h, nodes)

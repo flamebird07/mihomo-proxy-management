@@ -417,12 +417,12 @@ class RunCollectTests(unittest.TestCase):
     def test_upsert_migrates_renumbered_source_in_place(self):
         """A row created under an old 源编号 is updated, not duplicated."""
         old = [{"record_id": "old1",
-                "fields": {"节点名": "us-01", "来源": "飞兔", "源编号": 4}}]
+                "fields": {"节点名": "us-01", "来源": "CoffeeCloud", "源编号": 3}}]
         client = FakeClient(old_rows=old)
         code = run_collect(
             settings(dry_run=False), client, Logger(),
-            env_values={"SUBSCRIPTION_URL_1": ENV["SUBSCRIPTION_URL_1"]},
-            fetcher=fetcher_map({ENV["SUBSCRIPTION_URL_1"]: YAML_ONE}),
+            env_values={"SUBSCRIPTION_URL_3": ENV["SUBSCRIPTION_URL_3"]},
+            fetcher=fetcher_map({ENV["SUBSCRIPTION_URL_3"]: YAML_ONE}),
             now_ms=1_700_000_000_000,
         )
         self.assertEqual(code, 0)
@@ -432,7 +432,7 @@ class RunCollectTests(unittest.TestCase):
                         if call[0] == "batch_create" and call[1] == "tbl-n"]
         self.assertEqual(len(node_updates), 1)
         self.assertEqual(node_updates[0][2], "old1")
-        self.assertEqual(node_updates[0][3]["源编号"], 1)
+        self.assertEqual(node_updates[0][3]["源编号"], 2)
         self.assertEqual(node_creates, [])
 
     def test_secrets_and_node_passwords_never_logged(self):

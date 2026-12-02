@@ -3,6 +3,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1]/'scripts'))
 import pytest
 import source1_independent as s1
+from node_ops.runner import entries_from_rows
+from node_ops.feishu import upsert_node_rows
 
 
 def test_status_not_delay_controls_success():
@@ -86,3 +88,76 @@ def test_streak_is_carried_over_only_for_the_same_current_config():
     assert s1._advance_streaks([changed], previous, delays) == ({'client': 1}, {'client': True})
     delays['openai'] = {}
     assert s1._advance_streaks([node], previous, delays) == ({'client': 0}, {'client': False})
+
+
+def test_windows_source1_nodes_are_readable_by_shared_pipeline(monkeypatch):
+    class SharedTable:
+        def __init__(self):
+            self.rows = [
+                {'record_id': 'existing', 'fields': {
+                    '节点名': 'existing', '来源': '飞兔', '源编号': 1,
+                    '节点配置JSON': '{"name":"existing","server":"old.invalid"}',
+                    '同步时间': 99, '延迟ms': 20, '存活': True,
+                }},
+                {'record_id': 'other', 'fields': {'节点名': 'existing', '来源': 'CoffeeCloud'}},
+            ]
+
+        def list_records(self, table_id):
+            assert table_id == 'shared'
+            return [
+                {**row, 'fields': {key: str(value) if key == '源编号' else value
+                                   for key, value in row['fields'].items()}}
+                for row in self.rows
+            ]
+
+        def batch_create(self, table_id, records):
+            assert table_id == 'shared'
+            ids = [f'new-{len(self.rows) + i}' for i in range(len(records))]
+            self.rows.extend({'record_id': rid, **record} for rid, record in zip(ids, records))
+            return ids
+
+        def update_record(self, table_id, record_id, fields):
+            assert table_id == 'shared'
+            assert record_id == 'existing'
+            self.rows[0]['fields'].update(fields)
+
+    def ensure_table(client, spec, log):
+        assert spec['name'] == '节点测速总表'
+        return {'table_id': 'shared'}
+
+    monkeypatch.setattr(s1.provider_feishu, 'ensure_table', ensure_table)
+    client = SharedTable()
+    nodes = [{'name': name, 'type': 'ss', 'server': f'{name}.invalid'}
+             for name in ('existing', 'new')]
+    log = s1.ConsoleLog()
+    s1.publish_shared_nodes(client, nodes, log)
+    s1.publish_shared_nodes(client, nodes, log)
+    entries, skipped = entries_from_rows(client.rows, log)
+    assert skipped == 1
+    assert {entry.name: entry.config for entry in entries} == {
+        'existing': {'name': 'existing', 'server': 'old.invalid'},
+        'existing [2]': {**nodes[0], 'name': 'existing [2]'},
+        'new': nodes[1],
+    }
+    assert all(entry.source_number == 1 for entry in entries)
+    assert client.rows[0]['fields']['同步时间'] == 99
+    assert client.rows[0]['fields']['延迟ms'] == 20
+    assert client.rows[0]['fields']['存活'] is True
+    assert client.rows[1]['fields']['来源'] == 'CoffeeCloud'
+
+    # A measurement update can advance only the measurement fields.
+    upsert_node_rows(client, 'shared', [{'fields': {
+        '节点名': 'existing', '来源': '飞兔', '源编号': 1,
+        '节点配置JSON': '{"name":"existing","server":"stale.invalid"}',
+        '延迟ms': 30,
+    }}, {'fields': {
+        '节点名': 'expired', '来源': '飞兔', '存活': True,
+    }}], 100, log.info)
+    entries, _ = entries_from_rows(client.rows, log)
+    assert entries[0].config['server'] == 'old.invalid'
+    assert client.rows[0]['fields']['延迟ms'] == 30
+    assert len(client.rows) == 4
+
+    monkeypatch.setattr(client, 'list_records', lambda _: client.rows[:3])
+    with pytest.raises(RuntimeError, match='source1_shared_readback_mismatch expected=2 verified=1'):
+        s1.publish_shared_nodes(client, nodes, log)

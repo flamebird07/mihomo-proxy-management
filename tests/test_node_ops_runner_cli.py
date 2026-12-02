@@ -188,7 +188,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(valid_rows)
         self.assertTrue(all("GPT可用" in row["fields"] for row in valid_rows))
 
-    def test_identity_and_source_number_preserved_verbatim(self):
+    def test_measurement_update_leaves_identity_and_source_number_untouched(self):
         original = node_row("us-01", "飞兔", 1,
                             实际地区="旧地区", 延迟ms=999, 存活=True,
                             测速目标="old-target", 地区检测时间=123)
@@ -198,16 +198,12 @@ class PipelineTests(unittest.TestCase):
                        if call[0] == "update_record" and call[1] == "tbl-n"]
         self.assertEqual(len(node_writes), 1)
         fields = node_writes[0][3]
-        # Write-discipline ruling: identity columns are preserved verbatim
-        # EXCEPT 同步时间 - the last-valid-rate clock advances with the
-        # round's stamp when the probe produced a rate.
+        # Measurement updates leave the collector's columns untouched.
         for key in schema.NODES_IDENTITY_FIELDS:
-            if key == "同步时间":
-                continue
-            self.assertEqual(fields[key], original["fields"][key], key)
+            if key != "同步时间":
+                self.assertNotIn(key, fields)
         self.assertGreater(fields["同步时间"], original["fields"].get("同步时间", 0),
                            "valid rate advances the tombstone clock")
-        self.assertEqual(fields["源编号"], 1)
         self.assertEqual(fields["延迟ms"], 100)
         self.assertEqual(fields["实际地区"], "美国/加利福尼亚")
         self.assertTrue(fields["存活"])

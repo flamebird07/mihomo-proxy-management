@@ -510,10 +510,7 @@ class XiguaMainTokenTests(unittest.TestCase):
 
 
 class Source1EntrypointTests(unittest.TestCase):
-    """source1_independent cannot be imported off Windows (source3_compatible
-    pulls ctypes.wintypes), so the wiring is checked structurally everywhere
-    and functionally in a POSIX subprocess that stops at the credential gate.
-    """
+    """Exercise the source1 credential gate with a synthetic empty extraction."""
 
     def test_main_uses_the_shared_resolver_and_fails_closed(self):
         text = (SCRIPTS / "source1_independent.py").read_text(encoding="utf-8")
@@ -523,18 +520,20 @@ class Source1EntrypointTests(unittest.TestCase):
         self.assertNotIn("env['FEISHU_APP_ID']", text)
 
     def run_entrypoint(self, env_text, process_token=None):
-        """Run __main__ in a temp HOME whose ``~/.hermes/.env`` shadows the
-        default env file; stub source3_compatible so the import works on POSIX.
-        The run must exit at the credential gate — never reaches Feishu/mihomo.
-        """
+        """Run __main__ with a temp HOME and without touching any live service."""
         with tempfile.TemporaryDirectory() as tmp:
             env_dir = Path(tmp) / ".hermes"
             env_dir.mkdir()
             (env_dir / ".env").write_text(env_text, encoding="utf-8")
             child = (
                 "import sys, types, runpy\n"
+                f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+                "sys.argv.extend(['--pid', '1'])\n"
+                "extractor = types.ModuleType('extract_source1_readonly')\n"
+                "extractor.EXPECTED_EXE = 'synthetic'\n"
+                "extractor.collect_all_nodes = lambda pid: {'nodes': []}\n"
+                "sys.modules['extract_source1_readonly'] = extractor\n"
                 "stub = types.ModuleType('source3_compatible')\n"
-                "stub.atomic_json = lambda *a, **k: None\n"
                 "stub.eligible_candidates = lambda *a, **k: []\n"
                 "sys.modules['source3_compatible'] = stub\n"
                 f"runpy.run_path({str(SCRIPTS / 'source1_independent.py')!r}, "
@@ -571,12 +570,10 @@ class Source1EntrypointTests(unittest.TestCase):
         token = fake_token()
         proc = self.run_entrypoint("FEISHU_APP_ID=id\nFEISHU_APP_SECRET=secret\n",
                                    process_token=token)
-        # The gate passes; the run then stops at the absent production state
-        # file (KeyError 'tables') — proof the token was accepted without ever
-        # reaching Feishu or mihomo.
+        # The gate passes, then the empty extraction stops before Feishu or mihomo.
         self.assertNotIn("app_token_missing", proc.stderr)
         self.assertNotIn("credentials_missing", proc.stderr)
-        self.assertIn("KeyError", proc.stderr)
+        self.assertIn("source1_zero_extracted_nodes", proc.stderr)
         self.assertNotIn(token, proc.stderr)
 
 

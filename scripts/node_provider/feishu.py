@@ -21,6 +21,7 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
 from . import schema
+from .subscription import SubscriptionError, semantic_key
 
 RETRY_CODES = {1254290, 1254291, 1254607, 99991400, 1310213}
 TOKEN_CODES = {99991661, 99991663, 99991664, 99991668}
@@ -374,6 +375,56 @@ def _row_sync_ms(fields: dict) -> Optional[int]:
     if isinstance(value, str) and value.strip().isdigit():
         return int(value.strip())
     return None
+
+
+def node_config_key(fields: dict) -> Optional[str]:
+    """Identify a node by its full configuration other than its display name."""
+    raw = fields.get("节点配置JSON")
+    if isinstance(raw, list):
+        raw = "".join(str(item.get("text", "")) for item in raw if isinstance(item, dict))
+    try:
+        config = raw if isinstance(raw, dict) else json.loads(raw)
+        return semantic_key(config) if isinstance(config, dict) else None
+    except (TypeError, ValueError, SubscriptionError):
+        return None
+
+
+def append_source1_rows(client: FeishuClient, table_id: str, records: List[dict],
+                        log: Callable[[str], None]) -> int:
+    """Append distinct source-1 configs while preserving every existing row."""
+    source = schema.SOURCE_BY_INDEX[1]
+    existing = [row.get("fields") or {} for row in client.list_records(table_id)]
+    source_rows = [fields for fields in existing if _row_source(fields) == source]
+    occupied = {_row_name(fields) for fields in source_rows}
+    seen = {node_config_key(fields) for fields in source_rows}
+    pending_names = {_row_name(record["fields"]) for record in records}
+    creates = []
+    for record in records:
+        fields = record["fields"]
+        key = node_config_key(fields)
+        if key is None or key in seen:
+            continue
+        original = name = _row_name(fields)
+        suffix = 2
+        while name in occupied or (name != original and name in pending_names):
+            name = f"{original} [{suffix}]"
+            suffix += 1
+        config = json.loads(fields["节点配置JSON"])
+        config["name"] = name
+        creates.append({"fields": {
+            **fields, "节点名": name,
+            "节点配置JSON": json.dumps(config, ensure_ascii=False, allow_nan=False),
+        }})
+        occupied.add(name)
+        seen.add(key)
+    if not creates:
+        log("records append source=1 created=0")
+        return 0
+    created = len(client.batch_create(table_id, creates))
+    if created != len(creates):
+        raise FeishuError("source1_partial_append", f"expected={len(creates)} created={created}")
+    log(f"records append source=1 created={created}")
+    return created
 
 
 def upsert_source_rows(client: FeishuClient, table_id: str, source_number: int,

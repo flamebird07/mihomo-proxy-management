@@ -21,6 +21,7 @@ from . import builder, collect as collect_mod, collect_state, schema
 from .envfile import EnvFileError, read_env_file
 from .feishu import (
     FeishuError,
+    append_source1_rows,
     ensure_table,
     replace_source_rows,
     tombstone_stale_rows,
@@ -299,9 +300,13 @@ def run_collect(settings: Settings, client, logger: Logger, *,
     for source_number in sorted(grouped):
         source_records = grouped[source_number]
         try:
-            written = upsert_source_rows(
-                client, nodes_table["table_id"], source_number,
-                source_records, stamp, logger.info)
+            if source_number == 1:
+                written = append_source1_rows(client, nodes_table["table_id"],
+                                              source_records, logger.info)
+            else:
+                written = upsert_source_rows(
+                    client, nodes_table["table_id"], source_number,
+                    source_records, stamp, logger.info)
         except FeishuError as exc:
             logger.error(f"table write failed source={source_number} "
                          f"class={exc.kind}")

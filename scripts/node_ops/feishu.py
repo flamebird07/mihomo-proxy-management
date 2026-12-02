@@ -308,10 +308,8 @@ def _sync_ms(fields: dict):
 def upsert_node_rows(client, table_id: str, records: List[dict],
                      now_ms: int, log) -> int:
     """Measuring-side write (user ruling): update each row's measurement
-    columns in place, matched by (来源, 节点名); append rows that vanished
-    from the read (another host added them mid-round is not possible here -
-    entries come from the same table - but keeps the write total).  Never
-    deletes; 同步时间 is present on a record only when this round produced a
+    columns in place, matched by (来源, 节点名). Rows that vanished during
+    probing are left to the collector. 同步时间 is present only when this round produced a
     valid rate, so the clock means "last valid rate" and failed probes leave
     the old clock untouched."""
     existing = client.list_records(table_id)
@@ -337,28 +335,27 @@ def upsert_node_rows(client, table_id: str, records: List[dict],
         raise last if last else RuntimeError(what)
 
     updated = 0
-    created = 0
+    missing = 0
     failed = 0
+    measurement_fields = (*schema.NODES_MEASUREMENT_FIELDS, "同步时间")
     for record in records:
         fields = {k: v for k, v in (record.get("fields") or {}).items() if v is not None}
         key = (_cell_text(fields.get("来源")), _cell_text(fields.get("节点名")))
         matched = by_key.pop(key, None)
+        if matched is None:
+            missing += 1
+            continue
         try:
-            if matched is not None:
-                _retry(lambda: client.update_record(table_id, matched["record_id"], fields),
-                       "update")
-                updated += 1
-            else:
-                fields.setdefault("同步时间", now_ms)
-                _retry(lambda: client.batch_create(table_id, [{"fields": fields}]),
-                       "create")
-                created += 1
+            changes = {name: fields[name] for name in measurement_fields if name in fields}
+            _retry(lambda: client.update_record(table_id, matched["record_id"], changes),
+                   "update")
+            updated += 1
         except Exception:  # noqa: BLE001 - one slow row must not kill the round
             failed += 1
-    log(f"records upsert updated={updated} created={created} failed={failed}")
-    if failed and not (updated or created):
+    log(f"records upsert updated={updated} missing={missing} failed={failed}")
+    if failed and not updated:
         raise FeishuError("api_error", "upsert_all_rows_failed")
-    return updated + created
+    return updated
 
 
 def tombstone_stale_rows(client, table_id: str, stale_minutes: int,
