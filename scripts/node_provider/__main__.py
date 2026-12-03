@@ -7,7 +7,7 @@ Usage (from ``scripts/``, or with ``scripts`` on PYTHONPATH):
   python -m node_provider -o providers/xigua-provider.yaml
   python -m node_provider --region 美国 --min-nodes 3 -o ...
 
-  # collect: extract nodes and replace 「节点测速总表」
+  # collect: extract nodes and append to 「节点测速总表」
   python -m node_provider --collect --sources-env config/subscription.env --dry-run
   python -m node_provider --collect --from-app source1,source3 --dry-run
 
@@ -54,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Extract nodes to Feishu, or rebuild a mihomo provider YAML.",
     )
     parser.add_argument("--collect", action="store_true",
-                        help="extract nodes and replace 「节点测速总表」 (default: provide)")
+                        help="extract nodes and append to 「节点测速总表」 (default: provide)")
     parser.add_argument("--from-app", default="",
                         help="app extraction channels, comma separated: "
                              "source1,source3,source4")

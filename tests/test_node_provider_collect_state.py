@@ -1,8 +1,9 @@
-"""node_provider daily-collect state: skip logic, per-source replacement, upsert.
+"""node_provider daily-collect state: skip logic, per-source append, attempt state.
 
 All clients are synthetic: no network, no real Feishu, no file state.
 """
 
+import json
 import os
 import sys
 import time
@@ -15,7 +16,7 @@ if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 
 from node_provider import collect, collect_state, schema  # noqa: E402
-from node_provider.feishu import FeishuError, replace_source_rows  # noqa: E402
+from node_provider.feishu import FeishuError, append_source_rows  # noqa: E402
 from node_provider.logutil import Logger  # noqa: E402
 from node_provider.runner import Settings, run_collect  # noqa: E402
 from node_provider.subscription import SubscriptionError  # noqa: E402
@@ -187,80 +188,45 @@ class ReadSkipTests(unittest.TestCase):
                             for line in logger.lines))
 
 
-class ReplaceSourceRowsTests(unittest.TestCase):
-    class TableClient:
-        def __init__(self, rows, *, shortfall=False):
-            self.rows = list(rows)
-            self.shortfall = shortfall
-            self.calls = []
-            self._seq = 0
+class AppendSourceRowsTests(unittest.TestCase):
+    @staticmethod
+    def record(source_number, name, server):
+        return {"fields": {
+            "源编号": source_number, "来源": schema.SOURCE_BY_INDEX[source_number],
+            "节点名": name, "节点配置JSON": json.dumps({"name": name, "server": server}),
+        }}
 
-        def list_records(self, table_id):
-            self.calls.append(("list_records", table_id))
-            return list(self.rows)
+    def test_each_source_appends_collision_and_deduplicates_retry(self):
+        for source_number in schema.SOURCE_BY_INDEX:
+            with self.subTest(source_number=source_number):
+                old = self.record(source_number, "same", "old.invalid")
+                new = self.record(source_number, "same", "new.invalid")
+                client = TableClient(node_rows=[{"record_id": "old", **old}])
+                args = (client, "tbl-nodes", source_number, [new], lambda _m: None)
+                self.assertEqual(append_source_rows(*args), 1)
+                self.assertEqual(append_source_rows(*args), 0)
+                rows = client.rows["tbl-nodes"]
+                self.assertEqual(rows[0], {"record_id": "old", **old})
+                self.assertEqual(rows[1]["fields"]["节点名"], "same [2]")
+                self.assertEqual(json.loads(rows[1]["fields"]["节点配置JSON"])["name"],
+                                 "same [2]")
+                self.assertFalse(any(call[0] in ("update_record", "batch_delete")
+                                     for call in client.calls))
 
-        def batch_create(self, table_id, records):
-            self.calls.append(("batch_create", table_id, records))
-            wanted = records[:-1] if self.shortfall else records
-            ids = []
-            for record in wanted:
-                self._seq += 1
-                record_id = f"new{self._seq}"
-                ids.append(record_id)
-                self.rows.append({"record_id": record_id,
-                                  "fields": dict(record["fields"])})
-            return ids
+    def test_partial_append_can_be_retried_without_duplicates(self):
+        class PartialClient(TableClient):
+            def batch_create(self, table_id, records):
+                return super().batch_create(table_id, records[:1])
 
-        def batch_delete(self, table_id, record_ids):
-            self.calls.append(("batch_delete", table_id, record_ids))
-            self.rows = [row for row in self.rows
-                         if row.get("record_id") not in record_ids]
-            return len(record_ids)
-
-    def test_only_source_rows_are_deleted(self):
-        rows = [
-            {"record_id": "a1", "fields": {"源编号": 1, "节点名": "src1-old"}},
-            {"record_id": "b1", "fields": {"源编号": "2", "节点名": "src2-old"}},
-        ]
-        client = self.TableClient(rows)
-        created = replace_source_rows(client, "tbl", 1,
-                                      [{"fields": {"源编号": 1, "节点名": "new"}}],
-                                      lambda _m: None)
-        self.assertEqual(created, 1)
-        remaining = {(r.get("record_id"), r["fields"].get("节点名")) for r in client.rows}
-        self.assertNotIn(("a1", "src1-old"), remaining)
-        self.assertIn(("b1", "src2-old"), remaining)
-        self.assertIn(("new1", "new"), remaining)
-
-    def test_create_incomplete_keeps_old_rows(self):
-        rows = [{"record_id": "a1", "fields": {"源编号": 1}}]
-        client = self.TableClient(rows, shortfall=True)
-        created = replace_source_rows(
-            client, "tbl", 1,
-            [{"fields": {"源编号": 1}}, {"fields": {"源编号": 1}}],
-            lambda _m: None)
-        self.assertEqual(created, 1)
-        self.assertFalse(any(call[0] == "batch_delete" for call in client.calls))
-        self.assertIn("a1", [row["record_id"] for row in client.rows])
-
-    def test_concurrent_writer_rows_are_cleaned_by_last_finisher(self):
-        rows = [
-            {"record_id": "other-machine", "fields": {"源编号": 1}},
-            {"record_id": "mine-old", "fields": {"源编号": 1}},
-        ]
-        client = self.TableClient(rows)
-        replace_source_rows(client, "tbl", 1,
-                            [{"fields": {"源编号": 1}}], lambda _m: None)
-        ids = [row["record_id"] for row in client.rows]
-        self.assertNotIn("other-machine", ids)
-        self.assertNotIn("mine-old", ids)
-        self.assertIn("new1", ids)
-
-    def test_empty_records_refuses_replacement(self):
-        client = self.TableClient([{"record_id": "a1", "fields": {"源编号": 1}}])
-        self.assertEqual(replace_source_rows(client, "tbl", 1, [], lambda _m: None), 0)
-        self.assertEqual(client.calls, [])
-        self.assertEqual([row["record_id"] for row in client.rows], ["a1"])
+        client = PartialClient()
+        records = [self.record(3, name, f"{name}.invalid") for name in ("a", "b")]
+        args = (client, "tbl-nodes", 3, records, lambda _m: None)
+        with self.assertRaisesRegex(FeishuError, "source_partial_append"):
+            append_source_rows(*args)
+        self.assertEqual(append_source_rows(*args), 1)
+        self.assertEqual(append_source_rows(*args), 0)
+        self.assertEqual([row["fields"]["节点名"] for row in client.rows["tbl-nodes"]],
+                         ["a", "b"])
 
 
 class RecordAttemptsTests(unittest.TestCase):
@@ -527,7 +493,7 @@ class RunCollectStateTests(unittest.TestCase):
         self.assertTrue(any("skipped all sources within_24h" in line
                             for line in logger.lines))
 
-    def test_partial_skip_replaces_only_collected_source(self):
+    def test_partial_skip_appends_only_collected_source(self):
         node_rows = [
             {"record_id": "s1-old", "fields": {"源编号": 1, "节点名": "keep1"}},
             {"record_id": "s2-old", "fields": {"源编号": "2", "节点名": "old2"}},
@@ -543,7 +509,7 @@ class RunCollectStateTests(unittest.TestCase):
         self.assertIn("s1-old", node_ids)      # skipped source untouched
         self.assertIn("s3-old", node_ids)      # other source untouched
         # Write-discipline ruling: even the collected source's leftover row
-        # survives the write (append/update only); the time tombstone is the
+        # survives the write (append only); the time tombstone is the
         # sole deleter and these rows carry no clock.
         self.assertIn("s2-old", node_ids)
         self.assertTrue(any(record_id.startswith("new") for record_id in node_ids))

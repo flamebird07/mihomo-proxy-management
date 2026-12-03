@@ -2,7 +2,7 @@
 
 Read operations: tenant token, list tables, list records.
 Write operations (used by ``--collect`` only): create/patch tables and fields,
-batch create, batch delete, full table replacement.
+batch create, and time-based cleanup.
 
 Security contract:
   * app_secret and tenant_access_token are never logged, printed or stored
@@ -292,63 +292,6 @@ def ensure_tables(client: FeishuClient,
     return tables
 
 
-def replace_all(client: FeishuClient, table_id: str, records: List[dict],
-                log: Callable[[str], None], *, dry_run: bool = False,
-                allow_empty: bool = True) -> int:
-    """Full replacement: create new rows, then delete the old ones.
-
-    A failed/zero creation never deletes old rows.  With ``allow_empty=False``
-    an empty payload aborts the replacement.
-    """
-    existing = client.list_records(table_id)
-    old_ids = [row.get("record_id") for row in existing if row.get("record_id")]
-    if dry_run:
-        log(f"records dry-run create={len(records)} delete={len(old_ids)}")
-        return 0
-    if not records and not allow_empty:
-        log(f"records replace refused empty_payload keep_old={len(old_ids)}")
-        return 0
-    if not records:
-        if old_ids:
-            deleted = client.batch_delete(table_id, old_ids)
-            log(f"records deleted={deleted}")
-        else:
-            log("records created=0")
-        return 0
-    created_ids = client.batch_create(table_id, records)
-    created = len(created_ids)
-    log(f"records created={created}")
-    if created != len(records):
-        log("records delete skipped reason=create_incomplete")
-        return created
-    if old_ids:
-        deleted = client.batch_delete(table_id, old_ids)
-        log(f"records deleted={deleted}")
-    return created
-
-
-def _as_number(value: Any) -> Optional[int]:
-    """Parse a NUMBER field readback that may arrive as int or str."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        try:
-            return int(text)
-        except ValueError:
-            try:
-                return int(float(text))
-            except ValueError:
-                return None
-    return None
-
-
 def _row_source(fields: dict) -> str:
     value = fields.get("来源")
     if isinstance(value, list):
@@ -389,10 +332,12 @@ def node_config_key(fields: dict) -> Optional[str]:
         return None
 
 
-def append_source1_rows(client: FeishuClient, table_id: str, records: List[dict],
-                        log: Callable[[str], None]) -> int:
-    """Append distinct source-1 configs while preserving every existing row."""
-    source = schema.SOURCE_BY_INDEX[1]
+def append_source_rows(client: FeishuClient, table_id: str, source_number: int,
+                       records: List[dict], log: Callable[[str], None]) -> int:
+    """Append distinct configs for one source while preserving existing rows."""
+    if not records:
+        return 0
+    source = schema.SOURCE_BY_INDEX[source_number]
     existing = [row.get("fields") or {} for row in client.list_records(table_id)]
     source_rows = [fields for fields in existing if _row_source(fields) == source]
     occupied = {_row_name(fields) for fields in source_rows}
@@ -418,69 +363,14 @@ def append_source1_rows(client: FeishuClient, table_id: str, records: List[dict]
         occupied.add(name)
         seen.add(key)
     if not creates:
-        log("records append source=1 created=0")
+        log(f"records append source={source_number} created=0")
         return 0
     created = len(client.batch_create(table_id, creates))
     if created != len(creates):
-        raise FeishuError("source1_partial_append", f"expected={len(creates)} created={created}")
-    log(f"records append source=1 created={created}")
+        raise FeishuError("source_partial_append",
+                          f"source={source_number} expected={len(creates)} created={created}")
+    log(f"records append source={source_number} created={created}")
     return created
-
-
-def upsert_source_rows(client: FeishuClient, table_id: str, source_number: int,
-                       records: List[dict], now_ms: int,
-                       log: Callable[[str], None]) -> int:
-    """Fetch-side write discipline (user ruling, docs/CROSS-PLATFORM.md 5).
-
-    Append new rows and update the identity columns of existing rows matched
-    by (来源, 节点名) - a collect NEVER deletes, and it does not advance the
-    tombstone clock: 同步时间 on an existing row belongs to the measuring
-    side and means "last valid rate".  New rows start the clock at creation
-    (now_ms) so a node never measured still ages out after the window.
-
-    Matching deliberately ignores 源编号: source renumbering (e.g. 西瓜加速
-    4 -> 3) must migrate existing rows in place instead of creating a second
-    row for the same node.
-    """
-    if not records:
-        log(f"records upsert skipped empty_payload source={source_number}")
-        return 0
-    existing = client.list_records(table_id)
-    by_key: dict[tuple, dict] = {}
-    for row in existing:
-        rid = row.get("record_id")
-        fields = row.get("fields") or {}
-        if rid:
-            by_key[(_row_source(fields), _row_name(fields))] = row
-
-    def _retry(action):
-        """One retry with backoff: the Feishu API has slow windows where a
-        single call times out (observed live on collect writes)."""
-        import time as _time
-
-        try:
-            return action()
-        except FeishuError:
-            _time.sleep(2)
-            return action()
-
-    created = 0
-    updated = 0
-    for record in records:
-        fields = dict(record.get("fields") or {})
-        key = (_row_source(fields), _row_name(fields))
-        matched = by_key.pop(key, None)
-        if matched is None:
-            fields.setdefault("同步时间", now_ms)
-            _retry(lambda: client.batch_create(table_id, [{"fields": fields}]))
-            created += 1
-        else:
-            # Identity refresh only: never touch 同步时间 here.
-            fields.pop("同步时间", None)
-            _retry(lambda: client.update_record(table_id, matched["record_id"], fields))
-            updated += 1
-    log(f"records upsert source={source_number} created={created} updated={updated}")
-    return created + updated
 
 
 def tombstone_stale_rows(client: FeishuClient, table_id: str,
@@ -504,41 +394,3 @@ def tombstone_stale_rows(client: FeishuClient, table_id: str,
     log(f"records tombstoned={deleted} reason=stale_no_data "
         f"window_minutes={int(stale_minutes)}")
     return deleted
-
-
-def replace_source_rows(client: FeishuClient, table_id: str, source_number: int,
-                        records: List[dict],
-                        log: Callable[[str], None]) -> int:
-    """Replace only the rows belonging to one source.
-
-    New rows are created first; once every row was created, every pre-existing
-    row of the same source that is not one of the newly created rows is
-    deleted.  Under concurrent writers the last finisher therefore removes the
-    other machine's rows for this source and no duplicate rows remain.
-
-    An empty payload is refused: the source's old rows are kept.
-    """
-    if not records:
-        log(f"records replace refused empty_payload source={source_number}")
-        return 0
-    created_ids = list(client.batch_create(table_id, records))
-    created = len(created_ids)
-    log(f"records created={created} source={source_number}")
-    if created != len(records):
-        log("records delete skipped reason=create_incomplete")
-        return created
-    existing = client.list_records(table_id)
-    created_set = set(created_ids)
-    stale: List[str] = []
-    for row in existing:
-        fields = row.get("fields") or {}
-        if _as_number(fields.get("源编号")) != source_number:
-            continue
-        record_id = row.get("record_id")
-        if not record_id or record_id in created_set:
-            continue
-        stale.append(record_id)
-    if stale:
-        deleted = client.batch_delete(table_id, stale)
-        log(f"records deleted={deleted} source={source_number}")
-    return created

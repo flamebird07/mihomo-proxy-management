@@ -60,11 +60,10 @@ macOS 可读取其中的完整「节点配置JSON」，在本机隔离内核复�
 
 **用户裁定（2026-11-20，最高优先级，覆盖此前的"按源替换/保留"实现）——两个功能互不干扰的根基：**
 
-1. **抓取侧（node_provider collect、sync 链的表写入）只有追加和更新，没有删除能力**。
-   写入 = upsert：按行身份匹配（表2/表3：测速路径+来源+节点名；表1：源名称；总表：来源+节点名），
-   命中→更新该行字段；未命中→新增。载荷差异永不触发删除——一台机器的轮次绝不可能删掉
-   另一台机器（或自己）的任何来源行。总表源 1 在 Windows 和 macOS 上均只新增；
-   已有配置去重，同名且配置不同的新节点另起名称，既有行不覆盖。
+1. **「节点测速总表」对所有来源只追加配置**。Windows 和 macOS 使用同一规则，
+   同来源的相同配置去重，同名且配置不同的新节点另起名称。已有节点行保持原配置。
+   兼容同步链仍按表1的源名称、表2/表3的测速路径、来源和节点名，更新相应的展示记录。
+   载荷差异永不触发删除。
 2. **测速/自动切换侧（node_ops、sync 链测速半边）纯读节点身份，只写测量列**：
    速率（延迟ms）、实际地区、可不可用（存活/GPT可用/连续轮数）。
 3. **同步时间 = 时间墓碑时钟，语义是"最后一次测出有效速率的时刻"**（按小时累计）。
@@ -77,7 +76,7 @@ macOS 可读取其中的完整「节点配置JSON」，在本机隔离内核复�
 
 落地位置：sync 链 `upsert_records`（表1/表2/表3 及 ninja 流）；独立通道
 `source1_independent.replace_scope` / `source3_compatible`（原本连 Ninja 行都删，已改）；
-总表 `node_provider.feishu.upsert_source_rows` + `tombstone_stale_rows`；测量回写
+总表 `node_provider.feishu.append_source_rows` + `tombstone_stale_rows`；测量回写
 `node_ops.feishu.upsert_node_rows` + 墓碑；测试锚 `tests/test_write_discipline.py`
 （host-neutral，Windows 上同样运行）+ 各写入点的通道测试。
 

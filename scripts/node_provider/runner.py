@@ -2,11 +2,11 @@
 
 Default (provide): read 「有效节点」 -> rebuild -> atomic write.
 ``--collect``: extract nodes (subscription and/or app) -> per-source
-replacement of 「节点测速总表」 identity/config columns, skipping any source
+append to 「节点测速总表」, skipping any source
 attempted within the last 24 hours (recorded in 「采集状态」 by any machine).
 
 Side effects: Feishu network I/O and, unless ``--dry-run``, either one atomic
-YAML replacement or per-source Feishu row replacement plus a state upsert.  No
+YAML replacement or per-source Feishu append plus a state upsert.  No
 mihomo controller is contacted.
 """
 
@@ -21,11 +21,9 @@ from . import builder, collect as collect_mod, collect_state, schema
 from .envfile import EnvFileError, read_env_file
 from .feishu import (
     FeishuError,
-    append_source1_rows,
+    append_source_rows,
     ensure_table,
-    replace_source_rows,
     tombstone_stale_rows,
-    upsert_source_rows,
 )
 from .logutil import Logger
 from .subscription import DEFAULT_FETCH_PROXY, fetch_subscription
@@ -196,7 +194,7 @@ def run_collect(settings: Settings, client, logger: Logger, *,
                 source1_reader: Optional[Any] = None,
                 hostname: Optional[str] = None,
                 now_ms: Optional[int] = None) -> int:
-    """Extract nodes and replace the total table's identity/config columns."""
+    """Extract nodes and append distinct configurations to the total table."""
     if not settings.dry_run and client is None:
         logger.error("collect write mode requires Feishu credentials")
         return EXIT_USAGE
@@ -284,7 +282,7 @@ def run_collect(settings: Settings, client, logger: Logger, *,
     if settings.dry_run:
         sources = ",".join(str(number) for number in sorted(grouped))
         logger.info(f"dry-run: no Feishu write; node_rows={len(records)} "
-                    f"replace_sources=[{sources}]")
+                    f"append_sources=[{sources}]")
         return EXIT_OK
 
     try:
@@ -300,13 +298,8 @@ def run_collect(settings: Settings, client, logger: Logger, *,
     for source_number in sorted(grouped):
         source_records = grouped[source_number]
         try:
-            if source_number == 1:
-                written = append_source1_rows(client, nodes_table["table_id"],
-                                              source_records, logger.info)
-            else:
-                written = upsert_source_rows(
-                    client, nodes_table["table_id"], source_number,
-                    source_records, stamp, logger.info)
+            written = append_source_rows(
+                client, nodes_table["table_id"], source_number, source_records, logger.info)
         except FeishuError as exc:
             logger.error(f"table write failed source={source_number} "
                          f"class={exc.kind}")

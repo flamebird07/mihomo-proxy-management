@@ -115,19 +115,17 @@ class SupplementTests(unittest.TestCase):
                  patch.object(runner_mod, "ensure_table",
                               return_value={"table_id": "tblX"}), \
                  patch.object(runner_mod, "tombstone_stale_rows", return_value=0), \
-                 patch.object(runner_mod, "append_source1_rows",
-                              side_effect=lambda _c, _t, rows, _l: len(rows)) as append, \
-                 patch.object(runner_mod, "upsert_source_rows",
-                              side_effect=lambda _c, _t, number, rows, _n, _l: len(rows)) as replace:
+                 patch.object(runner_mod, "append_source_rows",
+                              side_effect=lambda _c, _t, _n, rows, _l: len(rows)) as append:
                 logger = runner_mod.Logger(None) if hasattr(runner_mod, "Logger") else None
                 code = runner_mod.run_collect(
                     settings, client=object(), logger=_NullLogger())
                 self.assertEqual(code, runner_mod.EXIT_OK)
             record.assert_called_once()
             written = {call.args[2]: len(call.args[3])
-                       for call in replace.call_args_list}
-            self.assertEqual([r["fields"]["节点名"] for r in append.call_args.args[2]], ["fetched-dup"])
-            self.assertNotIn(1, written)
+                       for call in append.call_args_list}
+            self.assertEqual(written.get(1), 1)
+            self.assertEqual(append.call_args_list[0].args[3][0]["fields"]["节点名"], "fetched-dup")
             self.assertEqual(written.get(2), 1)
 
     def test_supplement_alone_writes_source_one_when_fetch_fails(self):
@@ -143,17 +141,14 @@ class SupplementTests(unittest.TestCase):
                  patch.object(runner_mod, "ensure_table",
                               return_value={"table_id": "tblX"}), \
                  patch.object(runner_mod, "tombstone_stale_rows", return_value=0), \
-                 patch.object(runner_mod, "append_source1_rows",
-                              side_effect=lambda _c, _t, rows, _l: len(rows)) as append, \
-                 patch.object(runner_mod, "upsert_source_rows",
-                              side_effect=lambda _c, _t, number, rows, _n, _l: len(rows)) as replace:
+                 patch.object(runner_mod, "append_source_rows",
+                              side_effect=lambda _c, _t, _n, rows, _l: len(rows)) as append:
                 code = runner_mod.run_collect(
                     settings, client=object(), logger=_NullLogger())
                 self.assertEqual(code, runner_mod.EXIT_OK)
             written = {call.args[2]: len(call.args[3])
-                       for call in replace.call_args_list}
-            self.assertEqual(written, {})
-            self.assertEqual(len(append.call_args.args[2]), 1)
+                       for call in append.call_args_list}
+            self.assertEqual(written, {1: 1})
 
     def test_all_skipped_with_supplement_still_writes(self):
         """Rolling-24h skip no longer short-circuits when a supplement exists."""
@@ -172,17 +167,14 @@ class SupplementTests(unittest.TestCase):
                  patch.object(runner_mod, "ensure_table",
                               return_value={"table_id": "tblX"}), \
                  patch.object(runner_mod, "tombstone_stale_rows", return_value=0), \
-                 patch.object(runner_mod, "append_source1_rows",
-                              side_effect=lambda _c, _t, rows, _l: len(rows)) as append, \
-                 patch.object(runner_mod, "upsert_source_rows",
-                              side_effect=lambda _c, _t, number, rows, _n, _l: len(rows)) as replace:
+                 patch.object(runner_mod, "append_source_rows",
+                              side_effect=lambda _c, _t, _n, rows, _l: len(rows)) as append:
                 code = runner_mod.run_collect(
                     settings, client=object(), logger=_NullLogger())
                 self.assertEqual(code, runner_mod.EXIT_OK)
             written = {call.args[2]: len(call.args[3])
-                       for call in replace.call_args_list}
-            self.assertEqual(written, {})
-            self.assertEqual(len(append.call_args.args[2]), 1)
+                       for call in append.call_args_list}
+            self.assertEqual(written, {1: 1})
 
 
 class _NullLogger:

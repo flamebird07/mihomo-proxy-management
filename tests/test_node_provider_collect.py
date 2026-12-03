@@ -388,8 +388,8 @@ class RunCollectTests(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertTrue(any("no nodes collected" in line for line in logger.lines))
 
-    def test_write_upserts_total_table_and_never_deletes_by_payload(self):
-        """Write-discipline ruling: collect appends/updates only.  A leftover
+    def test_write_appends_to_total_table_and_never_deletes_by_payload(self):
+        """Write-discipline ruling: collect only appends.  A leftover
         row of the same source survives the write (no 同步时间 -> the time
         tombstone keeps it fail-closed); only a stale clock ever deletes."""
         old = [{"record_id": "old1", "fields": {"节点名": "gone", "源编号": 1}}]
@@ -414,8 +414,8 @@ class RunCollectTests(unittest.TestCase):
         self.assertEqual([row["fields"]["节点名"] for row in client.rows["tbl-n"]],
                          ["gone", fields["节点名"]])
 
-    def test_upsert_migrates_renumbered_source_in_place(self):
-        """A row created under an old 源编号 is updated, not duplicated."""
+    def test_collect_preserves_renumbered_source_row_on_name_collision(self):
+        """A row with a historical source number retains its original identity."""
         old = [{"record_id": "old1",
                 "fields": {"节点名": "us-01", "来源": "CoffeeCloud", "源编号": 3}}]
         client = FakeClient(old_rows=old)
@@ -430,10 +430,12 @@ class RunCollectTests(unittest.TestCase):
                         if call[0] == "update_record" and call[1] == "tbl-n"]
         node_creates = [call for call in client.calls
                         if call[0] == "batch_create" and call[1] == "tbl-n"]
-        self.assertEqual(len(node_updates), 1)
-        self.assertEqual(node_updates[0][2], "old1")
-        self.assertEqual(node_updates[0][3]["源编号"], 2)
-        self.assertEqual(node_creates, [])
+        self.assertEqual(node_updates, [])
+        self.assertEqual(len(node_creates), 1)
+        fields = node_creates[0][2][0]["fields"]
+        self.assertEqual(fields["源编号"], 2)
+        self.assertEqual(fields["节点名"], "us-01 [2]")
+        self.assertEqual(client.rows["tbl-n"][0], old[0])
 
     def test_secrets_and_node_passwords_never_logged(self):
         logger = Logger()

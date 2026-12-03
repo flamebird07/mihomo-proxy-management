@@ -1008,7 +1008,7 @@ sudo /usr/local/bin/mihomo-proxy-management groups [--json]
 * **本地节点文件**：定时流水线不会把 `providers/nextin.yaml` 或
   `providers/supplements/*.yaml` 自动上传到飞书。明确指定新文件时，可通过
   `node_provider --collect --supplement-yaml <文件>` 手动导入。
-  采集成功的源 1 配置只追加。完整配置去重，不同配置同名时使用独立名称。
+  所有来源的节点配置写入共享总表时都只追加。完整配置按来源去重，同名的不同配置使用独立名称。
 * 源 4（西瓜加速 App）通道与上游流水线 argv 保持一致（`--from-app source4`）：macOS 上
   无 DPAPI/ShuttleClient，通道按 `profile_missing` 优雅记失败并继续（每 app 通道独立容错，
   永不断轮）。

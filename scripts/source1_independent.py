@@ -271,7 +271,7 @@ def publish_shared_nodes(client, nodes, log):
         record['fields'] = {key: fields[key] for key in schema.NODES_IDENTITY_FIELDS}
 
     table_id = provider_feishu.ensure_table(client, schema.NODES_TABLE, log.info)['table_id']
-    provider_feishu.append_source1_rows(client, table_id, records, log.info)
+    provider_feishu.append_source_rows(client, table_id, source_number, records, log.info)
 
     expected = {provider_feishu.node_config_key(record['fields']) for record in records}
     fields = [row.get('fields') or {} for row in client.list_records(table_id)]

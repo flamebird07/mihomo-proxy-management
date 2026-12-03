@@ -5,9 +5,8 @@ Two modes, one package:
   * default (provide): read the 「有效节点」 table from Feishu Bitable and
     rebuild an atomically written mihomo file-provider YAML.
   * ``--collect``: extract nodes from subscription links and/or the desktop
-    apps (explicit ``--from-app`` opt-in) and fully replace the identity/config
-    columns of 「节点测速总表」.  Measurement columns are reset and belong to
-    node_ops.
+    apps (explicit ``--from-app`` opt-in) and append distinct configurations
+    to 「节点测速总表」. Measurement columns belong to node_ops.
 
 Feishu Bitable is the only hand-off surface with node_ops: the two packages
 never import each other and never share local state.  This module never talks
