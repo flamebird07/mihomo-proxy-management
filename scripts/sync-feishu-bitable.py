@@ -3435,10 +3435,15 @@ def _field_text(value: Any) -> str:
 
 
 def _node_row_key(fields: dict) -> tuple:
-    """Row identity in the shared nodes/gpt tables: (path, 来源, 节点名)."""
-    return (path_label(fields.get("测速路径")),
-            _field_text(fields.get("来源")),
-            _field_text(fields.get("节点名")))
+    """Keep distinct source-1 configurations even if their labels match."""
+    path = path_label(fields.get("测速路径"))
+    key = (path, _field_text(fields.get("来源")), _field_text(fields.get("节点名")))
+    if path == "源1独立Mihomo" and fields.get("节点配置JSON"):
+        from node_provider.feishu import node_config_key
+        config = node_config_key(fields)
+        if config is not None:
+            return (*key, config)
+    return key
 
 
 def _source_row_key(fields: dict) -> tuple:
@@ -3667,6 +3672,24 @@ def upsert_records(client: FeishuClient, table_id: str, records: list[dict],
         key = row_key(fields)
         matched = existing_by_key.pop(key, None)
         if matched is not None:
+            previous = matched.get("fields") or {}
+            if previous.get("节点配置JSON"):
+                fields.pop("节点配置JSON", None)
+            if table_key in ("nodes", "gpt_regions") and is_main_path(path_label(fields.get("测速路径"))):
+                # A failed probe on one host cannot erase another host's success.
+                if _row_clock(fields) and _row_clock(previous) > _row_clock(fields):
+                    continue
+                for name in ("延迟ms", "chatgpt延迟ms", "openai延迟ms", "Grok延迟ms"):
+                    if isinstance(fields.get(name), (int, float)) and fields[name] <= 0:
+                        fields.pop(name)
+                if fields.get("存活") is False and previous.get("存活") is True:
+                    fields.pop("存活")
+                if fields.get("实际地区") == "未知" and previous.get("实际地区") not in (None, "", "未知"):
+                    for name in ("实际地区", "地区组", "地区检测时间"):
+                        fields.pop(name, None)
+                if fields.get("GPT可用") is False and previous.get("GPT可用") is True:
+                    for name in ("GPT可用", "连续通过轮数", "同步时间"):
+                        fields.pop(name, None)
             updates.append({"record_id": matched["record_id"], "fields": fields})
         elif _degenerate(key):
             # A payload row with an all-empty key cannot be attributed to any
@@ -3685,7 +3708,20 @@ def upsert_records(client: FeishuClient, table_id: str, records: list[dict],
     if updates:
         counts["updated"] = client.update_records(table_id, updates)
     if stale_ids:
-        counts["deleted"] = client.batch_delete(table_id, stale_ids)
+        candidates = set(stale_ids)
+        still_expired = []
+        for row in client.list_records(table_id):
+            rid = row.get("record_id")
+            if rid not in candidates:
+                continue
+            fields = row.get("fields") or {}
+            label = path_label(fields.get("测速路径"))
+            fast_refresh = nodes_table and is_independent_path(label) and label != "源1独立Mihomo"
+            clock = _row_clock(fields)
+            if clock and now_ms - clock > (independent_ms if fast_refresh else tombstone_ms):
+                still_expired.append(rid)
+        if still_expired:
+            counts["deleted"] = client.batch_delete(table_id, still_expired)
     log.info(
         f"upsert {table_key} created={counts['created']} "
         f"updated={counts['updated']} tombstoned={counts['deleted']} "

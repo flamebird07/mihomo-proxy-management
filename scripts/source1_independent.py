@@ -170,10 +170,12 @@ def replace_scope(client, table, records, *, table_key, log, upsert):
     upsert(client, table, records, log, table_key=table_key)
     saved = [r['fields'] for r in client.list_records(table)
              if r.get('fields', {}).get('测速路径') == LABEL]
-    expected = {r['fields']['节点名']: r['fields'] for r in records}
-    by_name = {r.get('节点名'): r for r in saved}
-    for name, want in expected.items():
-        row = by_name.get(name)
+    for record in records:
+        want = record['fields']
+        expected_config = provider_feishu.node_config_key(want)
+        matches = (item for item in saved if item.get('节点名') == want['节点名']
+                   and (expected_config is None or provider_feishu.node_config_key(item) == expected_config))
+        row = max(matches, key=lambda item: item.get('同步时间') or 0, default=None)
         if row is None:
             raise RuntimeError('source1_readback_names_mismatch')
         _verify_row(row, want)
@@ -207,8 +209,8 @@ def _verify_row(row, want):
     if '连续通过轮数' in want and int(row.get('连续通过轮数', -1)) != want['连续通过轮数']:
         raise RuntimeError('source1_streak_readback_mismatch')
     if '节点配置JSON' in want:
-        expected = _decode_config(want['节点配置JSON'])
-        if expected is None or _decode_config(row.get('节点配置JSON')) != expected:
+        expected = provider_feishu.node_config_key(want)
+        if expected is None or provider_feishu.node_config_key(row) != expected:
             raise RuntimeError('source1_config_readback_mismatch')
     for key in ('延迟ms', 'Grok延迟ms', 'chatgpt延迟ms', 'openai延迟ms'):
         if key in want and float(row.get(key, -1)) != float(want[key]):
@@ -332,7 +334,7 @@ def sync(client, node_table, region_table, log, helpers, nodes):
              ('节点配置JSON', helpers['FT_TEXT'], None),
              ('连续通过轮数', helpers['FT_NUMBER'], helpers['NUMBER_PROPERTY'])], log)
         ensure_latency_fields(client, node_table, log, helpers)
-        replace_scope(client, node_table, records,
+        replace_scope(client, node_table, [record for record in records if record['fields']['存活']],
                                table_key='nodes', log=log,
                                upsert=helpers['upsert_records'])
         helpers['ensure_fields'](client, region_table,
@@ -344,7 +346,8 @@ def sync(client, node_table, region_table, log, helpers, nodes):
         for record in region_records:
             record['fields']['测速路径'] = LABEL
             record['fields']['代理组'] = '源1独立GPT候选'
-        region_saved = replace_scope(client, region_table, region_records,
+        region_saved = replace_scope(client, region_table,
+                                     [record for record in region_records if record['fields'].get('GPT可用')],
                                      table_key='gpt_regions', log=log,
                                      upsert=helpers['upsert_records'])
         _verify_candidates(region_saved, candidates)

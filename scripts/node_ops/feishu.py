@@ -19,6 +19,7 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
 from . import schema
+from .model import node_config_key
 
 RETRY_CODES = {1254290, 1254291, 1254607, 99991400, 1310213}
 TOKEN_CODES = {99991661, 99991663, 99991664, 99991668}
@@ -299,26 +300,28 @@ def _sync_ms(fields: dict):
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return int(value)
+        try:
+            value = int(value)
+        except (ValueError, OverflowError):
+            return None
+        return value if value >= 10**12 else None
     if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+        value = int(value.strip())
+        return value if value >= 10**12 else None
     return None
 
 
 def upsert_node_rows(client, table_id: str, records: List[dict],
                      now_ms: int, log) -> int:
-    """Measuring-side write (user ruling): update each row's measurement
-    columns in place, matched by (来源, 节点名). Rows that vanished during
-    probing are left to the collector. 同步时间 is present only when this round produced a
-    valid rate, so the clock means "last valid rate" and failed probes leave
-    the old clock untouched."""
+    """Refresh positive measurements on the exact configuration that was probed."""
     existing = client.list_records(table_id)
     by_key = {}
     for row in existing:
         rid = row.get("record_id")
         fields = row.get("fields") or {}
-        if rid:
-            by_key[(_cell_text(fields.get("来源")), _cell_text(fields.get("节点名")))] = row
+        config = node_config_key(fields)
+        if rid and config is not None:
+            by_key.setdefault((_cell_text(fields.get("来源")), _cell_text(fields.get("节点名")), config), row)
     def _retry(action, what: str):
         """Run a write, retrying twice with backoff on transient Feishu
         errors (the API has slow windows where single PUTs time out)."""
@@ -337,16 +340,32 @@ def upsert_node_rows(client, table_id: str, records: List[dict],
     updated = 0
     missing = 0
     failed = 0
-    measurement_fields = (*schema.NODES_MEASUREMENT_FIELDS, "同步时间")
     for record in records:
         fields = {k: v for k, v in (record.get("fields") or {}).items() if v is not None}
-        key = (_cell_text(fields.get("来源")), _cell_text(fields.get("节点名")))
+        measured = {name: fields[name] for name in ("延迟ms", "chatgpt延迟ms", "openai延迟ms")
+                    if isinstance(fields.get(name), (int, float)) and fields[name] > 0}
+        if not measured:
+            continue
+        key = (_cell_text(fields.get("来源")), _cell_text(fields.get("节点名")), node_config_key(fields))
         matched = by_key.pop(key, None)
         if matched is None:
             missing += 1
             continue
         try:
-            changes = {name: fields[name] for name in measurement_fields if name in fields}
+            previous = _sync_ms(matched.get("fields") or {})
+            if previous is not None and previous >= now_ms:
+                continue
+            changes = {**measured, "存活": True, "同步时间": now_ms}
+            # A GPT pass requires both targets in one round. Combining positive
+            # values from different hosts or rounds would fake a prior pass.
+            if not {"chatgpt延迟ms", "openai延迟ms"} <= measured.keys():
+                changes.pop("chatgpt延迟ms", None)
+                changes.pop("openai延迟ms", None)
+            if fields.get("测速目标"):
+                changes["测速目标"] = fields["测速目标"]
+            if _cell_text(fields.get("实际地区")) not in ("", "未知"):
+                changes.update({name: fields[name] for name in ("实际地区", "地区组", "地区检测时间")
+                                if name in fields})
             _retry(lambda: client.update_record(table_id, matched["record_id"], changes),
                    "update")
             updated += 1
@@ -364,10 +383,17 @@ def tombstone_stale_rows(client, table_id: str, stale_minutes: int,
     (同步时间) is older than *stale_minutes*.  Unreadable clock keeps the
     row (fail-closed).  Time-driven only."""
     threshold = int(stale_minutes) * 60 * 1000
-    stale = [row.get("record_id") for row in client.list_records(table_id)
-             if row.get("record_id")
-             and _sync_ms(row.get("fields") or {}) is not None
-             and (now_ms - _sync_ms(row.get("fields") or {})) > threshold]
+    def expired(row):
+        clock = _sync_ms(row.get("fields") or {})
+        return clock is not None and now_ms - clock > threshold
+
+    candidates = {row["record_id"] for row in client.list_records(table_id)
+                  if row.get("record_id") and expired(row)}
+    if not candidates:
+        return 0
+    # A parallel host may have just refreshed a candidate.
+    stale = [row["record_id"] for row in client.list_records(table_id)
+             if row.get("record_id") in candidates and expired(row)]
     if not stale:
         return 0
     deleted = client.batch_delete(table_id, stale)
@@ -376,36 +402,40 @@ def tombstone_stale_rows(client, table_id: str, stale_minutes: int,
     return deleted
 
 
-def replace_all(client: FeishuClient, table_id: str, records: List[dict],
-                log: Callable[[str], None], *, dry_run: bool = False,
-                allow_empty: bool = True) -> int:
-    """Full replacement: create new rows, then delete the old ones.
+VALID_OBSERVATION_INTERVAL_MS = 6 * 60 * 60 * 1000
 
-    A failed/zero creation never deletes old rows.  With ``allow_empty=False``
-    an empty payload aborts the replacement (protects the node table from a
-    total-collection failure wiping it).
-    """
-    existing = client.list_records(table_id)
-    old_ids = [row.get("record_id") for row in existing if row.get("record_id")]
-    if dry_run:
-        log(f"records dry-run create={len(records)} delete={len(old_ids)}")
-        return 0
-    if not records and not allow_empty:
-        log(f"records replace refused empty_payload keep_old={len(old_ids)}")
-        return 0
+
+def append_valid_rows(client: FeishuClient, table_id: str, records: List[dict],
+                      now_ms: int, log: Callable[[str], None], *,
+                      stale_minutes: int) -> int:
+    """Append immutable successful observations. Old rows expire separately."""
     if not records:
-        if old_ids:
-            deleted = client.batch_delete(table_id, old_ids)
-            log(f"records deleted={deleted}")
-        else:
-            log("records created=0")
         return 0
-    created = client.batch_create(table_id, records)
-    log(f"records created={created}")
-    if created != len(records):
-        log("records delete skipped reason=create_incomplete")
-        return created
-    if old_ids:
-        deleted = client.batch_delete(table_id, old_ids)
-        log(f"records deleted={deleted}")
+
+    def key(fields):
+        config = node_config_key(fields)
+        if config is None:
+            return None
+        return (_cell_text(fields.get("来源")), config, _cell_text(fields.get("地区组")))
+
+    interval = min(VALID_OBSERVATION_INTERVAL_MS, stale_minutes * 60_000 // 2)
+    recent = set()
+    for row in client.list_records(table_id):
+        fields = row.get("fields") or {}
+        clock = _sync_ms(fields)
+        if fields.get("GPT可用") is True and clock is not None and 0 <= now_ms - clock < interval:
+            recent.add(key(fields))
+
+    pending = []
+    for record in records:
+        fields = record.get("fields") or {}
+        identity = key(fields)
+        if fields.get("GPT可用") is not True or identity is None or identity in recent:
+            continue
+        recent.add(identity)
+        pending.append(record)
+    created = client.batch_create(table_id, pending) if pending else 0
+    log(f"records append valid created={created} skipped={len(records) - len(pending)}")
+    if created != len(pending):
+        raise FeishuError("api_error", "valid_append_incomplete")
     return created

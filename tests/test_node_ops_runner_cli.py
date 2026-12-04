@@ -135,6 +135,21 @@ class EntryTests(unittest.TestCase):
         self.assertEqual([(e.name, e.source) for e in entries],
                          [("dup", "CoffeeCloud"), ("solo", "飞兔")])
 
+    def test_same_source_same_name_distinct_config_routes_measurement_to_its_row(self):
+        first = dict(node_row("same", server="1.1.1.1"), record_id="first")
+        second = dict(node_row("same", server="2.2.2.2"), record_id="second")
+
+        class PartialProber:
+            def probe(self, nodes, names=None):
+                assert [node["server"] for node in nodes] == ["1.1.1.1", "2.2.2.2"]
+                return ProbeResult(delays={names[1]: 90})
+
+        client = FakeClient(node_rows=[first, second])
+        summary = run(settings(), Logger(None), client=client,
+                      prober=PartialProber(), now=1_600_000_100)
+        assert summary.collected == 2
+        assert [call[2] for call in client.calls if call[0] == "update_record"] == ["second"]
+
     def test_duplicate_rows_never_recreate_master_rows(self):
         client = FakeClient(node_rows=[
             dict(node_row("dup", "CoffeeCloud", 2), record_id="r1"),
@@ -171,15 +186,15 @@ class PipelineTests(unittest.TestCase):
                 prober=FakeProber())
         self.assertEqual(caught.exception.exit_code, 3)
 
-    def test_write_mode_replaces_both_tables(self):
+    def test_write_mode_appends_valid_without_deleting_existing_rows(self):
         client = FakeClient(node_rows=[node_row("us-01")],
                             valid_rows=[{"fields": {"来源": "飞兔", "节点名": "us-01",
-                                                    "连续通过轮数": 1}}])
+                                                    "连续通过轮数": 1, "节点配置JSON": json.dumps(config("us-01", "1.1.1.1"))}}])
         summary = run(settings(dry_run=False), Logger(None), client=client,
-                      prober=FakeProber())
+                      prober=FakeProber(), now=1_600_000_100)
         self.assertEqual(summary.wrote_nodes, summary.collected)
         # Write discipline: the master table is UPDATED in place (measured
-        # rows), the derived valid table is rebuilt via creates.
+        # rows), while effective observations are appended.
         updates = [call for call in client.calls if call[0] == "update_record"]
         self.assertEqual(len(updates), summary.collected)
         creates = [call for call in client.calls if call[0] == "batch_create"]
@@ -187,6 +202,7 @@ class PipelineTests(unittest.TestCase):
         valid_rows = [call[2] for call in creates if call[1] == "tbl-v"][0]
         self.assertTrue(valid_rows)
         self.assertTrue(all("GPT可用" in row["fields"] for row in valid_rows))
+        self.assertFalse(any(call[0] == "batch_delete" for call in client.calls))
 
     def test_measurement_update_leaves_identity_and_source_number_untouched(self):
         original = node_row("us-01", "飞兔", 1,
@@ -213,7 +229,7 @@ class PipelineTests(unittest.TestCase):
         client = FakeClient(node_rows=[node_row("us-01", "CoffeeCloud", 3)],
                             valid_rows=[{"fields": {"来源": "CoffeeCloud",
                                                     "节点名": "us-01",
-                                                    "连续通过轮数": 1}}])
+                                                    "连续通过轮数": 1, "节点配置JSON": json.dumps(config("us-01", "1.1.1.1"))}}])
         run(settings(dry_run=False), Logger(None), client=client, prober=FakeProber())
         valid_rows = [call[2] for call in client.calls
                       if call[0] == "batch_create" and call[1] == "tbl-v"][0]
@@ -222,7 +238,7 @@ class PipelineTests(unittest.TestCase):
     def test_streak_restored_from_feishu_previous_rows(self):
         client = FakeClient(node_rows=[node_row("us-01")],
                             valid_rows=[{"fields": {"来源": "飞兔", "节点名": "us-01",
-                                                    "连续通过轮数": 1}}])
+                                                    "连续通过轮数": 1, "节点配置JSON": json.dumps(config("us-01", "1.1.1.1"))}}])
         summary = run(settings(dry_run=False), Logger(None), client=client,
                       prober=FakeProber())
         self.assertEqual(summary.valid, 1)

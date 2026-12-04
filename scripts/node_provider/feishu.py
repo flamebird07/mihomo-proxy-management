@@ -314,7 +314,10 @@ def _row_sync_ms(fields: dict) -> Optional[int]:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return int(value)
+        try:
+            return int(value)
+        except (ValueError, OverflowError):
+            return None
     if isinstance(value, str) and value.strip().isdigit():
         return int(value.strip())
     return None
@@ -380,14 +383,17 @@ def tombstone_stale_rows(client: FeishuClient, table_id: str,
     (同步时间) is older than *stale_minutes*.  An unreadable clock keeps the
     row (fail-closed).  Time-driven only - never payload-driven."""
     threshold = int(stale_minutes) * 60 * 1000
-    stale: List[str] = []
-    for row in client.list_records(table_id):
-        rid = row.get("record_id")
-        if not rid:
-            continue
-        sync_ms = _row_sync_ms((row.get("fields") or {}))
-        if sync_ms is not None and (now_ms - sync_ms) > threshold:
-            stale.append(rid)
+    def expired(row):
+        sync_ms = _row_sync_ms(row.get("fields") or {})
+        return sync_ms is not None and sync_ms >= 10**12 and now_ms - sync_ms > threshold
+
+    candidates = {row["record_id"] for row in client.list_records(table_id)
+                  if row.get("record_id") and expired(row)}
+    if not candidates:
+        return 0
+    # Do not use the first list as authority to delete a concurrently refreshed row.
+    stale = [row["record_id"] for row in client.list_records(table_id)
+             if row.get("record_id") in candidates and expired(row)]
     if not stale:
         return 0
     deleted = client.batch_delete(table_id, stale)

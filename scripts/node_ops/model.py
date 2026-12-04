@@ -2,8 +2,24 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
+
+
+def node_config_key(fields: dict) -> Optional[str]:
+    """Match the collector's configuration identity without importing it."""
+    raw = fields.get("节点配置JSON")
+    if isinstance(raw, list):
+        raw = "".join(str(item.get("text", "")) for item in raw if isinstance(item, dict))
+    try:
+        config = raw if isinstance(raw, dict) else json.loads(raw)
+        if not isinstance(config, dict):
+            return None
+        return json.dumps({key: value for key, value in config.items() if key != "name"},
+                          sort_keys=True, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass
@@ -23,6 +39,10 @@ class NodeEntry:
     config: Dict[str, Any]
     probe_name: str
     source_number: int = 0
+
+    @property
+    def config_identity(self) -> tuple[str, str, Optional[str]]:
+        return (*self.identity, node_config_key({"节点配置JSON": self.config}))
 
     @property
     def identity(self) -> tuple[str, str]:

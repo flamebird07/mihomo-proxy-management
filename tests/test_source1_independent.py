@@ -155,7 +155,7 @@ def test_windows_source1_nodes_are_readable_by_shared_pipeline(monkeypatch):
     }}], 100, log.info)
     entries, _ = entries_from_rows(client.rows, log)
     assert entries[0].config['server'] == 'old.invalid'
-    assert client.rows[0]['fields']['延迟ms'] == 30
+    assert client.rows[0]['fields']['延迟ms'] == 20
     assert len(client.rows) == 4
 
     monkeypatch.setattr(client, 'list_records', lambda _: client.rows[:3])

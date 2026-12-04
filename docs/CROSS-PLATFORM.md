@@ -29,7 +29,7 @@
   入口: scripts/sync-feishu-bitable.py（--speedtest-write / --ninja-only）
 
 链 B「流水线链」（自动分配用，Windows 每小时 / mac node-pipeline 3600s）:
-  collect(订阅槽位+App通道+本地补充) → 总表按源替换
+  collect(订阅槽位+App通道+本地补充) → 总表按来源与配置去重追加
   → node_ops 测总表(隔离内核, 空闲端口, 不碰生产) → 有效节点表
   → node_provider --output → 本机 file provider
   Windows 入口: scripts/run-node-pipeline.py
@@ -58,26 +58,31 @@ macOS 可读取其中的完整「节点配置JSON」，在本机隔离内核复�
 
 ## 5. 多机共存语义（Windows + Mac 同时跑）+ 写入纪律裁定
 
-**用户裁定（2026-11-20，最高优先级，覆盖此前的"按源替换/保留"实现）——两个功能互不干扰的根基：**
+**Windows 与 Mac 共享飞书节点表的写入约定（2026-12-04）**
 
 1. **「节点测速总表」对所有来源只追加配置**。Windows 和 macOS 使用同一规则，
-   同来源的相同配置去重，同名且配置不同的新节点另起名称。已有节点行保持原配置。
-   兼容同步链仍按表1的源名称、表2/表3的测速路径、来源和节点名，更新相应的展示记录。
-   载荷差异永不触发删除。
-2. **测速/自动切换侧（node_ops、sync 链测速半边）纯读节点身份，只写测量列**：
-   速率（延迟ms）、实际地区、可不可用（存活/GPT可用/连续轮数）。
+   同来源的相同配置去重。同名但配置不同的节点各自保留，测速用配置身份区分它们。
+   表2和表3按测速路径与来源归属写入，源1的表2配置也按完整配置区分。
+2. **测速侧只刷新已验证的测量值**。总表按来源、名称和配置核对后再写入。
+   GPT 的两个目标必须在同一轮通过，失败观测不会覆盖共享路径已经测得的成功值。
 3. **同步时间 = 时间墓碑时钟，语义是"最后一次测出有效速率的时刻"**（按小时累计）。
    本轮测出有效速率 → 推进时钟；测不出 → 时钟不动（旧值保留，原地更新不重置）。
-   新行以创建时刻起表。抓取侧的身份更新**不推进**时钟。
+   新行以创建时刻起表。采集重复配置时保留已有记录和时钟。
 4. **删除只有一个来源：时间墓碑**。行超过 `FEISHU_STALE_NODE_MINUTES`（默认 10080 分钟
    = 7 天，按小时精确）没有任何有效速率数据 → 删除，与载荷无关、与哪台机器无关。
-   时钟不可读 → 保留（fail-closed）。Ninja/独立路径行维持其独立的 60 分钟新鲜度窗口。
-   「有效节点」表是测速侧的派生输出，整表重建（它就是速率/可用性本身）。
+   时钟不可读时保留。Ninja 与源3的表2测量行维持60分钟窗口，日更源1使用通用窗口。
+   「有效节点」只追加成功观测。同一来源、配置和地区组的成功观测在六小时内复用，
+   发布器继续按既有24小时新鲜度筛选并按配置去重。两台机器几乎同时追加时允许产生
+   重复观测，读取会合并；追加结果较少或为空时也保留其他未过期记录。
+
+Windows 和 Mac 都需要升级写入脚本。Mac 的 LaunchDaemon 从安装目录加载共享 Python
+模块，从 GitHub 拉取代码后还需重新运行现有安装流程。仍运行旧代码的机器可能继续重建
+「有效节点」，两端完成升级后再做双机验收。
 
 落地位置：sync 链 `upsert_records`（表1/表2/表3 及 ninja 流）；独立通道
 `source1_independent.replace_scope` / `source3_compatible`（原本连 Ninja 行都删，已改）；
 总表 `node_provider.feishu.append_source_rows` + `tombstone_stale_rows`；测量回写
-`node_ops.feishu.upsert_node_rows` + 墓碑；测试锚 `tests/test_write_discipline.py`
+`node_ops.feishu.upsert_node_rows`、`append_valid_rows` + 墓碑；测试锚 `tests/test_write_discipline.py`
 （host-neutral，Windows 上同样运行）+ 各写入点的通道测试。
 
 ### 探测内核与宿主 TUN 的隔离（2026-11-21，`NODE_OPS_INTERFACE_NAME`）

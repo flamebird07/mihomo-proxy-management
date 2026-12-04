@@ -604,10 +604,9 @@ def _verify_node_rows(saved, records):
 
 
 def _verify_region_rows(region_saved, candidates, stamp):
-    saved_true = {r.get('节点名') for r in region_saved if r.get('GPT可用')}
+    saved_true = {r.get('节点名') for r in region_saved
+                  if r.get('GPT可用') and r.get('同步时间') == stamp}
     if not set(candidates) <= saved_true:
-        raise RuntimeError('independent_gpt_readback_mismatch')
-    if any(r.get('同步时间') != stamp for r in region_saved):
         raise RuntimeError('independent_gpt_readback_mismatch')
 
 
@@ -667,12 +666,9 @@ def sync(client, table_id, log, helpers, region_table_id=None):
             for record in region_records:
                 record['fields']['测速路径'] = LABEL
                 record['fields']['代理组'] = '源3独立GPT'
-            previous = [r['record_id'] for r in client.list_records(region_table_id)
-                        if r.get('fields', {}).get('测速路径') == LABEL]
-            if region_records:
-                client.batch_create(region_table_id, region_records)
-            if previous:
-                client.batch_delete(region_table_id, previous)
+            helpers['upsert_records'](client, region_table_id,
+                                      [r for r in region_records if r['fields'].get('GPT可用')], log,
+                                      table_key='gpt_regions')
             region_saved = [r['fields'] for r in client.list_records(region_table_id)
                             if r.get('fields', {}).get('测速路径') == LABEL]
             _verify_region_rows(region_saved, candidates, stamp)

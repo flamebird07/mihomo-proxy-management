@@ -7,7 +7,7 @@ nodes in an isolated mihomo core, and writes back only the measurement columns
 plus the 「有效节点」 table.
 
 Nothing here switches, reloads or otherwise mutates any mihomo controller.
-The only external side effect is Feishu table replacement (disabled by
+The only external side effect is Feishu node and observation updates (disabled by
 ``--dry-run``).
 """
 
@@ -20,10 +20,10 @@ from typing import Any, Dict, List, Optional
 
 from . import records, schema
 from . import feishu
-from .feishu import FeishuClient, ensure_tables, replace_all
+from .feishu import FeishuClient, ensure_tables
 from .gate import evaluate_nodes, previous_passes, previous_streaks
 from .logutil import Logger
-from .model import NodeEntry
+from .model import NodeEntry, node_config_key
 from .probe import IsolatedProber, ProbeResult, default_core_path
 
 DEFAULT_APP_TOKEN = "URo9bAsd5azYe5swAmtclIbEnNh"
@@ -88,7 +88,7 @@ def entries_from_rows(rows: List[dict], log: Logger) -> tuple[List[NodeEntry], i
     entries: List[NodeEntry] = []
     skipped = 0
     duplicates = 0
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, Optional[str]]] = set()
     for row in rows:
         fields = row.get("fields") if isinstance(row, dict) else None
         if not isinstance(fields, dict):
@@ -106,13 +106,16 @@ def entries_from_rows(rows: List[dict], log: Logger) -> tuple[List[NodeEntry], i
             skipped += 1
             continue
         source = records.field_text(fields.get("来源")).strip() or "未知"
-        # One entry per upsert key: feeding duplicated rows back into the
-        # write would recreate the copies faster than the tombstone retires
-        # them (R[来源, 节点名]).
-        if (source, name) in seen:
+        # Concurrent collectors can append distinct configurations under the
+        # same display name. Probe each variant, collapsing exact repeats only.
+        identity = (source, name, node_config_key(fields))
+        if identity[2] is None:
+            skipped += 1
+            continue
+        if identity in seen:
             duplicates += 1
             continue
-        seen.add((source, name))
+        seen.add(identity)
         entries.append(NodeEntry(
             name=name,
             source=source,
@@ -216,8 +219,8 @@ def run(settings: Settings, log: Logger,
     evaluations = evaluate_nodes(
         entries,
         result,
-        previous_streaks(previous_valid_rows),
-        previous_passes(node_rows),
+        previous_streaks(previous_valid_rows, by_config=True),
+        previous_passes(node_rows, by_config=True),
     )
     summary.probed = len(evaluations)
     summary.alive = sum(1 for item in evaluations if result.delays.get(item.entry.probe_name))
@@ -241,13 +244,18 @@ def run(settings: Settings, log: Logger,
         summary.wrote_nodes = feishu.upsert_node_rows(
             client, nodes_table["table_id"], node_records, stamp, log.info,
         )
-        summary.wrote_valid = replace_all(
-            client, valid_table["table_id"], valid_records, log.info, allow_empty=True,
+        stale_minutes = stale_node_window_minutes()
+        summary.wrote_valid = feishu.append_valid_rows(
+            client, valid_table["table_id"], valid_records, stamp, log.info,
+            stale_minutes=stale_minutes,
+        )
+        feishu.tombstone_stale_rows(
+            client, valid_table["table_id"], stale_minutes, stamp, log.info,
         )
         # The ONLY delete (write-discipline ruling): rows with no valid rate
         # for the window.  7 days by default, hour-accurate via 同步时间.
         feishu.tombstone_stale_rows(
-            client, nodes_table["table_id"], stale_node_window_minutes(),
+            client, nodes_table["table_id"], stale_minutes,
             stamp, log.info,
         )
     except feishu.FeishuError as exc:
@@ -257,7 +265,9 @@ def run(settings: Settings, log: Logger,
         raise RunError(f"table write failed ({detail})", exit_code=5) from None
     except Exception as exc:
         raise RunError(f"table write failed ({type(exc).__name__})", exit_code=5) from None
-    if summary.wrote_nodes < len(node_records):
+    if summary.wrote_nodes < sum(any((r["fields"].get(field) or 0) > 0
+                                     for field in ("延迟ms", "chatgpt延迟ms", "openai延迟ms"))
+                                 for r in node_records):
         # Partial write (slow Feishu rows): the round's measurements that DID
         # land keep their clock; the rest retry next round. Not a failure.
         log.warn(f"node write partial wrote={summary.wrote_nodes} "

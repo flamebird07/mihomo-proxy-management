@@ -1,16 +1,10 @@
-"""Validity gate and consecutive-pass streak handling.
-
-The streak lives in the Feishu 「有效节点」 table - NOT in a local history file.
-Before writing, the old row for (来源, 节点名) is read; a pass increments the
-streak, a failure resets it to 0.  Nodes that disappear this round lose their
-row automatically because the module replaces all of its rows.
-"""
+"""Evaluate new observations against previously confirmed passes."""
 
 from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Optional
 
-from .model import NodeEntry, NodeEvaluation
+from .model import NodeEntry, NodeEvaluation, node_config_key
 from .probe import ProbeResult
 from .regions import GROUP_UNKNOWN, classify_region_group
 
@@ -68,9 +62,9 @@ def field_number(value: Any) -> Optional[int]:
     return None
 
 
-def previous_streaks(rows: Iterable[Dict[str, Any]]) -> Dict[tuple[str, str], int]:
-    """Map (来源, 节点名) -> 连续通过轮数 from 「有效节点」 rows."""
-    streaks: Dict[tuple[str, str], int] = {}
+def previous_streaks(rows: Iterable[Dict[str, Any]], *, by_config: bool = False) -> Dict[tuple, int]:
+    """Read confirmed streaks from retained successful observations."""
+    streaks: Dict[tuple, int] = {}
     for row in rows:
         fields = row.get("fields") if isinstance(row, dict) else None
         if not isinstance(fields, dict):
@@ -82,11 +76,17 @@ def previous_streaks(rows: Iterable[Dict[str, Any]]) -> Dict[tuple[str, str], in
         value = field_number(fields.get("连续通过轮数"))
         if value is None:
             continue
-        streaks[(source, name)] = max(0, value)
+        identity = (source, name)
+        if by_config:
+            config = node_config_key(fields)
+            if config is None:
+                continue
+            identity = (*identity, config)
+        streaks[identity] = max(streaks.get(identity, 0), value)
     return streaks
 
 
-def previous_passes(rows: Iterable[Dict[str, Any]]) -> Dict[tuple[str, str], bool]:
+def previous_passes(rows: Iterable[Dict[str, Any]], *, by_config: bool = False) -> Dict[tuple, bool]:
     """Map (来源, 节点名) -> last round's chatgpt+openai pass, read from table one.
 
     「有效节点」 only stores nodes whose streak is already >= 2, so a node that
@@ -95,7 +95,7 @@ def previous_passes(rows: Iterable[Dict[str, Any]]) -> Dict[tuple[str, str], boo
     such a node's previous streak was exactly 1 (otherwise it would have had a
     「有效节点」 row) and therefore its current streak is 2.
     """
-    passed: Dict[tuple[str, str], bool] = {}
+    passed: Dict[tuple, bool] = {}
     for row in rows:
         fields = row.get("fields") if isinstance(row, dict) else None
         if not isinstance(fields, dict):
@@ -106,13 +106,19 @@ def previous_passes(rows: Iterable[Dict[str, Any]]) -> Dict[tuple[str, str], boo
             continue
         chatgpt = field_number(fields.get("chatgpt延迟ms")) or 0
         openai = field_number(fields.get("openai延迟ms")) or 0
-        passed[(source, name)] = chatgpt > 0 and openai > 0
+        identity = (source, name)
+        if by_config:
+            config = node_config_key(fields)
+            if config is None:
+                continue
+            identity = (*identity, config)
+        passed[identity] = passed.get(identity, False) or (chatgpt > 0 and openai > 0)
     return passed
 
 
 def evaluate_nodes(entries: List[NodeEntry], result: ProbeResult,
-                   previous: Optional[Dict[tuple[str, str], int]] = None,
-                   previous_passed: Optional[Dict[tuple[str, str], bool]] = None
+                   previous: Optional[Dict[tuple, int]] = None,
+                   previous_passed: Optional[Dict[tuple, bool]] = None
                    ) -> List[NodeEvaluation]:
     previous = previous or {}
     previous_passed = previous_passed or {}
@@ -122,11 +128,12 @@ def evaluate_nodes(entries: List[NodeEntry], result: ProbeResult,
         chatgpt = result.chatgpt.get(entry.probe_name)
         openai = result.openai.get(entry.probe_name)
         passed = bool(chatgpt) and bool(openai)
+        prior = previous.get(entry.config_identity, previous.get(entry.identity))
         if not passed:
             streak = 0
-        elif entry.identity in previous:
-            streak = max(0, int(previous[entry.identity] or 0)) + 1
-        elif previous_passed.get(entry.identity):
+        elif prior is not None:
+            streak = max(0, int(prior or 0)) + 1
+        elif previous_passed.get(entry.config_identity, previous_passed.get(entry.identity)):
             # Not in 「有效节点」 last round + passed last round => streak was 1.
             streak = 2
         else:

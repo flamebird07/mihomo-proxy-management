@@ -108,6 +108,29 @@ class UpsertDisciplineTests(unittest.TestCase):
         self.assertEqual([c[0] for c in client.calls], ["update"])
         self.assertEqual(len(client.rows), 1, "no duplicate rows")
 
+    def test_shared_failed_probe_keeps_previous_success(self):
+        existing = _row("r1", "node", "飞兔")
+        existing["fields"].update({"延迟ms": 90, "存活": True, "实际地区": "日本"})
+        failed = _payload("node", "飞兔", valid=False)
+        failed["fields"].update({"延迟ms": -1, "存活": False, "实际地区": "未知"})
+        client, counts = self.upsert([existing], [failed])
+        self.assertEqual(counts["deleted"], 0)
+        saved = client.rows[0]["fields"]
+        self.assertTrue(saved["存活"])
+        self.assertEqual(saved["延迟ms"], 90)
+        self.assertEqual(saved["实际地区"], "日本")
+
+    def test_source1_display_table_keeps_distinct_same_name_configs(self):
+        path = "源1独立Mihomo"
+        initial = _row("r1", "same", "飞兔", path=path)
+        initial["fields"]["节点配置JSON"] = '{"name":"same","server":"old.invalid"}'
+        added = {"fields": {**initial["fields"],
+                            "节点配置JSON": '{"name":"same","server":"new.invalid"}'}}
+        client, counts = self.upsert([initial], [added])
+        self.assertEqual(counts, {"created": 1, "updated": 0, "deleted": 0})
+        self.assertEqual(client.rows[0]["fields"]["节点配置JSON"],
+                         '{"name":"same","server":"old.invalid"}')
+
     def test_valid_rate_advances_the_clock_failed_rate_does_not(self):
         """同步时间 = last valid rate: the upsert writes it only when the
         builder produced one (failed rounds omit the field)."""
@@ -212,7 +235,7 @@ class ResilienceTests(unittest.TestCase):
 
         def list_records(self, _table_id):
             return [{"record_id": "r1", "fields": {"来源": "飞兔", "节点名": "n1",
-                                                   "同步时间": 1}}]
+                                                   "同步时间": 1, "节点配置JSON": {"server": "example.invalid"}}}]
 
         def update_record(self, _table_id, _rid, _fields):
             self.update_calls += 1
@@ -236,7 +259,7 @@ class ResilienceTests(unittest.TestCase):
 
         wrote = node_ops_feishu.upsert_node_rows(
             client, "tbl", [{"fields": {"来源": "飞兔", "节点名": "n1",
-                                        "存活": True, "同步时间": 99}}],
+                                        "存活": True, "延迟ms": 9, "节点配置JSON": {"server": "example.invalid"}}}],
             now_ms=100, log=log)
         self.assertEqual(wrote, 1)
         self.assertEqual(client.update_calls, 3, "two retries then success")
@@ -257,9 +280,9 @@ class ResilienceTests(unittest.TestCase):
             def list_records(self, _table_id):
                 return [
                     {"record_id": "r1", "fields": {"来源": "飞兔", "节点名": "n1",
-                                                   "同步时间": 1}},
+                                                   "同步时间": 1, "节点配置JSON": {"server": "example.invalid"}}},
                     {"record_id": "r2", "fields": {"来源": "飞兔", "节点名": "n2",
-                                                   "同步时间": 1}},
+                                                   "同步时间": 1, "节点配置JSON": {"server": "example.invalid"}}},
                 ]
 
         client = HalfDead(fail_first=0)
@@ -267,8 +290,8 @@ class ResilienceTests(unittest.TestCase):
 
         wrote = node_ops_feishu.upsert_node_rows(
             client, "tbl",
-            [{"fields": {"来源": "飞兔", "节点名": "n1", "存活": True}},
-             {"fields": {"来源": "飞兔", "节点名": "n2", "存活": True}}],
+            [{"fields": {"来源": "飞兔", "节点名": "n1", "存活": True, "延迟ms": 9, "节点配置JSON": {"server": "example.invalid"}}},
+             {"fields": {"来源": "飞兔", "节点名": "n2", "存活": True, "延迟ms": 9, "节点配置JSON": {"server": "example.invalid"}}}],
             now_ms=100, log=lines.append)
         self.assertEqual(wrote, 1, "the healthy row still lands")
         self.assertTrue(any("failed=1" in line for line in lines))

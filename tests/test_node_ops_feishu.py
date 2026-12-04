@@ -123,48 +123,45 @@ class SchemaIdempotencyTests(unittest.TestCase):
         self.assertIn("未知", options)
 
 
-class ReplaceAllTests(unittest.TestCase):
-    def test_dry_run_never_creates_or_deletes(self):
-        client = FakeClient(records={"tbl": [{"record_id": "old"}]})
-        messages = []
-        feishu.replace_all(client, "tbl", [{"fields": {"a": 1}}],
-                           messages.append, dry_run=True)
-        kinds = [call[0] for call in client.calls]
-        self.assertNotIn("batch_create", kinds)
-        self.assertNotIn("batch_delete", kinds)
-        self.assertIn("list_records", kinds)
+class SharedObservationTests(unittest.TestCase):
+    NOW = 1_800_000_000_000
 
-    def test_create_then_delete_old_rows(self):
-        client = FakeClient(records={"tbl": [{"record_id": "old1"}, {"record_id": "old2"}]})
-        created = feishu.replace_all(client, "tbl", [{"fields": {"a": 1}}], lambda _m: None)
-        self.assertEqual(created, 1)
-        kinds = [call[0] for call in client.calls]
-        self.assertLess(kinds.index("batch_create"), kinds.index("batch_delete"))
-        delete = [call for call in client.calls if call[0] == "batch_delete"][0]
-        self.assertEqual(delete[2], ["old1", "old2"])
+    def row(self, host, *, stamp=None):
+        return {"fields": {
+            "来源": "飞兔", "节点名": "same-name", "地区组": "美国", "GPT可用": True,
+            "节点配置JSON": {"name": "same-name", "type": "ss", "server": host, "port": 443},
+            "同步时间": self.NOW if stamp is None else stamp,
+        }}
 
-    def test_failed_create_never_deletes(self):
-        class ZeroCreate(FakeClient):
-            def batch_create(self, table_id, records):
-                self.calls.append(("batch_create", table_id))
-                return 0
+    def append(self, client, records):
+        return feishu.append_valid_rows(client, "tbl", records, self.NOW,
+                                        lambda _m: None, stale_minutes=10_080)
 
-        client = ZeroCreate(records={"tbl": [{"record_id": "old"}]})
-        feishu.replace_all(client, "tbl", [{"fields": {"a": 1}}], lambda _m: None)
-        kinds = [call[0] for call in client.calls]
-        self.assertNotIn("batch_delete", kinds)
+    def test_smaller_or_empty_host_result_keeps_all_recent_rows(self):
+        a, b = self.row("a.invalid"), self.row("b.invalid")
+        client = FakeClient(records={"tbl": [a, b]})
+        self.assertEqual(self.append(client, [a]), 0)
+        self.assertEqual(self.append(client, []), 0)
+        self.assertFalse(any(call[0] in ("batch_create", "batch_delete") for call in client.calls))
 
-    def test_empty_payload_can_be_refused(self):
-        client = FakeClient(records={"tbl": [{"record_id": "old"}]})
-        feishu.replace_all(client, "tbl", [], lambda _m: None, allow_empty=False)
-        kinds = [call[0] for call in client.calls]
-        self.assertNotIn("batch_delete", kinds)
+    def test_same_name_different_config_is_appended_without_replacing(self):
+        a, b = self.row("a.invalid"), self.row("b.invalid")
+        client = FakeClient(records={"tbl": [a]})
+        self.assertEqual(self.append(client, [b, b]), 1)
+        self.assertEqual([call[0] for call in client.calls].count("batch_create"), 1)
+        self.assertNotIn("batch_delete", [call[0] for call in client.calls])
 
-    def test_empty_valid_payload_clears_table(self):
-        client = FakeClient(records={"tbl": [{"record_id": "old"}]})
-        feishu.replace_all(client, "tbl", [], lambda _m: None, allow_empty=True)
-        kinds = [call[0] for call in client.calls]
-        self.assertIn("batch_delete", kinds)
+    def test_expiry_rechecks_candidates_and_retains_exact_boundary(self):
+        cutoff = self.NOW - 7 * 86_400_000
+        rows = [dict(self.row("old.invalid", stamp=cutoff - 1), record_id="old"),
+                dict(self.row("edge.invalid", stamp=cutoff), record_id="edge"),
+                dict(self.row("refresh.invalid", stamp=cutoff - 1), record_id="refreshed")]
+        after = rows[:2] + [dict(self.row("refresh.invalid"), record_id="refreshed")]
+        client = FakeClient(records={"tbl": rows})
+        client.list_records = MagicMock(side_effect=[rows, after])
+        self.assertEqual(feishu.tombstone_stale_rows(client, "tbl", 10_080,
+                                                    self.NOW, lambda _m: None), 1)
+        self.assertIn(("batch_delete", "tbl", ["old"]), client.calls)
 
 
 class CredentialLoggingTests(unittest.TestCase):

@@ -16,7 +16,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from . import schema
 from .gate import field_number, field_text
-from .model import NodeEntry, NodeEvaluation
+from .model import NodeEntry, NodeEvaluation, node_config_key
 from .probe import ProbeResult
 from .regions import advise_groups, classify_region_group
 
@@ -44,9 +44,9 @@ def compact(fields: Dict[str, Any]) -> Dict[str, Any]:
             if value is not None and value != ""}
 
 
-def identity_index(rows: Iterable[Dict[str, Any]]) -> Dict[tuple[str, str], Dict[str, Any]]:
+def identity_index(rows: Iterable[Dict[str, Any]], *, by_config: bool = False) -> Dict[tuple, Dict[str, Any]]:
     """Map (来源, 节点名) -> the identity/config columns of a total-table row."""
-    index: Dict[tuple[str, str], Dict[str, Any]] = {}
+    index: Dict[tuple, Dict[str, Any]] = {}
     for row in rows:
         fields = row.get("fields") if isinstance(row, dict) else None
         if not isinstance(fields, dict):
@@ -55,16 +55,22 @@ def identity_index(rows: Iterable[Dict[str, Any]]) -> Dict[tuple[str, str], Dict
         name = field_text(fields.get("节点名")).strip()
         if not source or not name:
             continue
-        index[(source, name)] = {
+        identity = (source, name)
+        if by_config:
+            config = node_config_key(fields)
+            if config is None:
+                continue
+            identity = (*identity, config)
+        index[identity] = {
             key: fields[key] for key in schema.NODES_IDENTITY_FIELDS if key in fields
         }
     return index
 
 
 def _identity_fields(entry: NodeEntry,
-                     previous: Optional[Dict[str, Dict[str, Any]]],
+                     previous: Optional[Dict[tuple, Dict[str, Any]]],
                      sync_ms: int) -> Dict[str, Any]:
-    preserved = (previous or {}).get(entry.identity)
+    preserved = (previous or {}).get(entry.config_identity)
     if preserved is not None:
         fields = dict(preserved)
         # Feishu reads number fields back as strings; writing them verbatim
@@ -90,7 +96,7 @@ def build_node_records(entries: Iterable[NodeEntry], result: ProbeResult,
                        previous_rows: Optional[Iterable[Dict[str, Any]]] = None,
                        target_label: str = SPEEDTEST_TARGET_LABEL) -> List[Dict[str, Any]]:
     """Merge owned measurement columns onto preserved identity columns."""
-    previous = identity_index(previous_rows or [])
+    previous = identity_index(previous_rows or [], by_config=True)
     records: List[Dict[str, Any]] = []
     for entry in entries:
         name = entry.probe_name
