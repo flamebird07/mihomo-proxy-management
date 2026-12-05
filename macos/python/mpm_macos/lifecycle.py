@@ -1492,6 +1492,10 @@ def install(ctx: Context, *, quiet: bool = False, skip_start: bool = False) -> R
     config_report = configure(ctx, quiet=quiet, provider_nodes=nodes, secrets=secrets)
     report.data["configure"] = config_report.status
     report.warnings.extend(config_report.warnings)
+    reload_marker = os.path.join(layout.state_dir, "install-reload.pending")
+    if config_report.status == "CHANGED" and ctx.launchd().state().running:
+        write_atomic(reload_marker, "Rendered config requires a live reload\n", mode=0o600)
+    reload_pending = os.path.isfile(reload_marker)
 
     if _install_plist(ctx):
         report.add("LaunchDaemon plist installed")
@@ -1669,16 +1673,25 @@ def install(ctx: Context, *, quiet: bool = False, skip_start: bool = False) -> R
         report.add("install complete; service not started (--no-start)")
         return report
 
-    start_report = start(ctx, quiet=True, re_pin_gpt=True)
+    start_report = start(
+        ctx,
+        quiet=True,
+        mode=config_report.data.get("mode"),
+        re_pin_gpt=True,
+        reload_config=reload_pending,
+    )
     report.status = start_report.status
+    report.exit_code = start_report.exit_code
     report.data["start"] = start_report.status
     report.messages.extend(start_report.messages)
     report.warnings.extend(start_report.warnings)
     if start_report.status == "FAILED":
-        report.exit_code = start_report.exit_code
-        report.warn("install finished but the core could not be started")
-    elif not quiet:
-        report.add("installed; management CLI at " + layout.cli_entry)
+        report.warn("install finished but the core could not be started or reloaded")
+    else:
+        if reload_pending:
+            os.unlink(reload_marker)
+        if not quiet:
+            report.add("installed; management CLI at " + layout.cli_entry)
     return report
 
 
@@ -2192,7 +2205,7 @@ def _start_mixed(
     return report
 
 
-def _ensure_gpt_allocation(ctx: Context, report: Report) -> None:
+def _ensure_gpt_allocation(ctx: Context, report: Report) -> bool:
     """Re-pin GPT right after a core (re)load; best effort, never fatal.
 
     Every load recreates the proxy groups, so assignment mode's ``GPT``
@@ -2204,19 +2217,20 @@ def _ensure_gpt_allocation(ctx: Context, report: Report) -> None:
     """
     if not os.path.isfile(ctx.layout.valid_provider_file):
         # No measured pool yet: GPT is the regional fallback, nothing to switch.
-        return
+        return True
     try:
         selected = node_pipeline_mod.ensure_gpt_exit(ctx.layout, say=report.add)
     except Exception as exc:  # noqa: BLE001 - the core is healthy; only GPT is affected
         report.warn("GPT exit selection failed: " + sanitize(str(exc))[:200])
-        return
+        return False
     if selected:
         report.add("GPT exit verified: " + str(selected))
-    else:
-        report.warn(
-            "GPT exit could not be verified; GPT keeps its current member "
-            "(the next node-pipeline tick retries)"
-        )
+        return True
+    report.warn(
+        "GPT exit could not be verified; GPT keeps its current member "
+        "(the next node-pipeline tick retries)"
+    )
+    return False
 
 
 def start(
@@ -2226,6 +2240,7 @@ def start(
     mode: str | None = None,
     health_guard: Callable[[], None] | None = None,
     re_pin_gpt: bool = False,
+    reload_config: bool = False,
 ) -> Report:
     """Start the core.  TUN by default; mixed only when explicitly requested.
 
@@ -2237,6 +2252,8 @@ def start(
     ``re_pin_gpt`` makes a start (fresh or already-running) end with the
     verified GPT pick.  The boot/mpm-switch flow keeps its own pick in
     ``boot.boot_switch``, so only the direct CLI paths ask for it here.
+    ``reload_config`` applies an updated install to an already-running core
+    and verifies GPT immediately after the reload.
     """
     report = Report(command="start")
     layout = ctx.layout
@@ -2319,7 +2336,18 @@ def start(
             report.warn("; ".join(state.reasons) or "degraded mode recorded")
         if not quiet:
             report.add("core already running; no second instance started")
-        if re_pin_gpt:
+        if reload_config:
+            if not node_pipeline_mod._reload_core(layout, say=report.add):
+                report.status = "FAILED"
+                report.exit_code = int(ExitCode.NOT_READY)
+                report.warn("the running core did not accept the rendered configuration")
+                return report
+            if report.status == "UNCHANGED":
+                report.status = "OK"
+            if not _ensure_gpt_allocation(ctx, report):
+                report.status = "DEGRADED"
+                report.exit_code = int(ExitCode.NOT_READY)
+        elif re_pin_gpt:
             _ensure_gpt_allocation(ctx, report)
         return report
 

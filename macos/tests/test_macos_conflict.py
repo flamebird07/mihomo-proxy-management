@@ -38,6 +38,7 @@ def _executor(
     ifconfig="",
     job_pid=100,
     ps=None,
+    ppid=None,
 ):
     executor = FakeExecutor()
     executor.set("scutil --nc list", (0, scutil, ""))
@@ -51,6 +52,11 @@ def _executor(
     executor.set(
         "ps -o comm=",
         lambda argv: (0, paths.get(int(argv[-1]), ""), ""),
+    )
+    parents = dict(ppid or {})
+    executor.set(
+        "ps -o ppid=",
+        lambda argv: (0, str(parents[int(argv[-1])]) if int(argv[-1]) in parents else "", ""),
     )
     for port, payload in (ports or {}).items():
         executor.set(f"lsof -nP -iTCP:{port}", (0, payload, ""))
@@ -224,6 +230,37 @@ def test_own_mihomo_identified_by_executable_path():
         )
     )
     assert report.ok is True, report.reasons
+
+
+def test_staged_kernel_child_of_launchd_job_is_ours():
+    """The runner executes a pinned kernel copy: its child is still us."""
+    report = conflict.detect(
+        _executor(
+            ports={7890: "p1794\ncmihomo\n", 9090: "p1794\ncmihomo\n"},
+            route="interface: utun6\n",
+            ifconfig=IFCONFIG_MIHOMO,
+            job_pid=1753,
+            ps={1794: "/tmp/mpm-kernel-zdhyt8lu/mihomo"},
+            ppid={1794: 1753},
+        )
+    )
+    assert report.ok is True, report.reasons
+    assert report.foreign_default_utun == ""
+    assert report.project_pids == [1794]
+
+
+def test_child_of_a_foreign_process_is_still_foreign():
+    """Only the launchd job's children are ours, not any mihomo-looking PID."""
+    report = conflict.detect(
+        _executor(
+            ports={7890: "p1794\ncmihomo\n", 9090: "p1794\ncmihomo\n"},
+            job_pid=1753,
+            ps={1794: "/tmp/mpm-kernel-zdhyt8lu/mihomo"},
+            ppid={1794: 1},
+        )
+    )
+    assert report.ok is False
+    assert any("7890" in reason for reason in report.reasons)
 
 
 def test_foreign_process_named_mihomo_is_not_ours():

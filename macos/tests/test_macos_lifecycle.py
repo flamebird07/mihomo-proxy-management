@@ -410,6 +410,58 @@ def test_start_repins_gpt_for_an_already_running_core(tmp_path, monkeypatch):
     assert calls == [ctx]
 
 
+def test_live_install_retries_rejected_reload_then_repins_gpt(tmp_path, monkeypatch):
+    ctx, harness, _network = _installed(tmp_path)
+    ctx.tun_observer = _tun_sequence(NO_TUN, WITH_TUN)
+    assert lifecycle.start(ctx, quiet=True).status == "OK"
+    with open(ctx.layout.config, "a", encoding="utf-8") as handle:
+        handle.write("\n# Old rendered configuration\n")
+
+    calls = []
+    outcomes = iter([False, True])
+
+    def reload_core(layout, *, say):
+        calls.append("reload")
+        return next(outcomes)
+
+    def ensure_gpt(layout, *, say):
+        calls.append("verify GPT")
+        return "verified exit"
+
+    monkeypatch.setattr(lifecycle.node_pipeline_mod, "_reload_core", reload_core)
+    monkeypatch.setattr(lifecycle.node_pipeline_mod, "ensure_gpt_exit", ensure_gpt)
+    Path(ctx.layout.valid_provider_file).write_text("proxies: []\n", encoding="utf-8")
+
+    first = lifecycle.install(ctx, quiet=True)
+    assert first.status == "FAILED"
+    assert first.exit_code != 0
+    assert calls == ["reload"]
+    assert harness.running
+
+    retry = lifecycle.install(ctx, quiet=True)
+    assert retry.data["configure"] == "UNCHANGED"
+    assert retry.status == "OK"
+    assert calls == ["reload", "reload", "verify GPT"]
+    assert harness.running
+
+    assert lifecycle.install(ctx, quiet=True).status == "UNCHANGED"
+    assert calls == ["reload", "reload", "verify GPT", "verify GPT"]
+
+
+def test_live_reload_reports_unverified_gpt_without_stopping_core(tmp_path, monkeypatch):
+    ctx, harness, _network = _installed(tmp_path)
+    ctx.tun_observer = _tun_sequence(NO_TUN, WITH_TUN)
+    assert lifecycle.start(ctx, quiet=True).status == "OK"
+    Path(ctx.layout.valid_provider_file).write_text("proxies: []\n", encoding="utf-8")
+    monkeypatch.setattr(lifecycle.node_pipeline_mod, "_reload_core", lambda *a, **k: True)
+    monkeypatch.setattr(lifecycle.node_pipeline_mod, "ensure_gpt_exit", lambda *a, **k: None)
+
+    report = lifecycle.start(ctx, quiet=True, reload_config=True)
+    assert report.status == "DEGRADED"
+    assert report.exit_code != 0
+    assert harness.running
+
+
 def test_restart_repins_gpt_after_the_new_core_is_up(tmp_path, monkeypatch):
     ctx, _harness, _network = _installed(tmp_path)
     ctx.tun_observer = _tun_sequence(NO_TUN, WITH_TUN, NO_TUN, WITH_TUN)

@@ -336,25 +336,47 @@ class _ProjectIdentity:
         self.job_pid = job_pid if job_pid is not None else launchd_pid(executor)
         self.binary_path = binary_path
         self._paths: dict[int, str] = {}
+        self._parents: dict[int, int | None] = {}
 
     def classify(self, owner: PortOwner) -> str:
         """``"project"``, ``"foreign"`` or ``"unknown"`` for a port owner.
 
-        ``"project"`` needs a *positive* identification: the launchd job PID
-        or the fixed executable path.  A PID that cannot be resolved to an
-        executable path is ``"unknown"``, never ``"foreign"``.
+        ``"project"`` needs a *positive* identification: the launchd job PID,
+        a child of that job, or the fixed executable path.  The child case is
+        the runner: it pins the gated bytes by executing a copy under
+        ``/tmp/mpm-kernel-*/mihomo``, so its kernel never carries the installed
+        path.  A PID that cannot be resolved at all is ``"unknown"``, never
+        ``"foreign"``.
         """
         if owner.pid is None:
             return "unknown"
-        if self.job_pid is not None and int(owner.pid) == int(self.job_pid):
-            return "project"
-        path = self._executable(owner.pid)
+        pid = int(owner.pid)
+        if self.job_pid is not None:
+            job_pid = int(self.job_pid)
+            if pid == job_pid or self._parent(pid) == job_pid:
+                return "project"
+        path = self._executable(pid)
         if not path:
             return "unknown"
         return "project" if is_project_executable(path, self.binary_path) else "foreign"
 
     def owns(self, owner: PortOwner) -> bool:
         return self.classify(owner) == "project"
+
+    def _parent(self, pid: int) -> int | None:
+        """Parent PID of ``pid``, or ``None`` when it cannot be read."""
+        if pid in self._parents:
+            return self._parents[pid]
+        parent: int | None = None
+        try:
+            result = self.executor.run(["ps", "-o", "ppid=", "-p", str(int(pid))])
+            if result.ok:
+                raw = (result.stdout or "").strip()
+                parent = int(raw) if raw.isdigit() else None
+        except Exception:  # noqa: BLE001 - unknown parent is "not ours"
+            parent = None
+        self._parents[pid] = parent
+        return parent
 
     def _executable(self, pid: int) -> str:
         if pid in self._paths:
