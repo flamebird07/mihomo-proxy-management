@@ -18,6 +18,8 @@ from node_provider.runner import DEFAULT_APP_TOKEN as DEFAULT_SHARED_APP_TOKEN
 from source3_compatible import eligible_candidates
 
 LABEL = '源1独立Mihomo'
+APP_EXE = EXPECTED_EXE.with_name('wmsxwd.exe')
+APP_START_TIMEOUT = 75
 TARGETS = {'grok': 'https://grok.com/', 'chatgpt': 'https://chatgpt.com/robots.txt',
            'openai': 'https://api.openai.com'}
 
@@ -35,22 +37,72 @@ class ConsoleLog:
         print(f'ERROR {message}', file=sys.stderr, flush=True)
 
 
-def find_core_pid():
-    """Exactly-one installed source1 AtlasCore via read-only CIM query."""
-    script = ("Get-CimInstance Win32_Process -Filter \"Name='AtlasCore_amd64.exe'\" | "
+def installed_pids(executable):
+    script = ("$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process "
+              f"-Filter \"Name='{executable.name}'\" | "
               "Where-Object { $_.ExecutablePath -eq "
-              f"'{EXPECTED_EXE}' }} | "
+              f"'{executable}' }} | "
               "Select-Object -ExpandProperty ProcessId")
     completed = subprocess.run(
         ['powershell', '-NoProfile', '-Command', script],
         capture_output=True, text=True, timeout=30,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    pids = [int(line) for line in completed.stdout.split() if line.strip().isdigit()]
-    if completed.returncode != 0 or len(pids) != 1:
-        raise RuntimeError(
-            f'source1_pid_ambiguous count={len(pids)}; keep exactly one source1 '
-            'App running or pass --pid explicitly')
-    return pids[0]
+    if completed.returncode:
+        raise RuntimeError('source1_process_query_failed')
+    return [int(line) for line in completed.stdout.split() if line.isdigit()]
+
+
+def stop_started_app(process):
+    # Limit the close to the instance this run started and its children.
+    if process.poll() is not None:
+        return
+    command = ['taskkill.exe', '/PID', str(process.pid), '/T']
+    options = {'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL,
+               'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0), 'timeout': 12}
+    subprocess.run(command, **options)
+    try:
+        process.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        if process.poll() is None:
+            subprocess.run([*command, '/F'], **options)
+        process.wait(timeout=8)
+
+
+@contextlib.contextmanager
+def app_core(pid, *, start_app):
+    if pid is not None:
+        yield pid
+        return
+    process = None
+    try:
+        cores = installed_pids(EXPECTED_EXE)
+        if not cores and start_app:
+            apps = installed_pids(APP_EXE)
+            if len(apps) > 1:
+                raise RuntimeError('source1_multiple_app_instances')
+            if not apps:
+                process = subprocess.Popen([str(APP_EXE)], cwd=APP_EXE.parent)
+            deadline = time.monotonic() + APP_START_TIMEOUT
+            while not cores and time.monotonic() < deadline:
+                time.sleep(1)
+                cores = installed_pids(EXPECTED_EXE)
+        if len(cores) != 1:
+            raise RuntimeError(f'source1_core_count={len(cores)}')
+        yield cores[0]
+    finally:
+        if process is not None:
+            stop_started_app(process)
+
+
+def read_app_nodes(pid):
+    # A new AtlasCore process can exist before the App has handed it its nodes.
+    deadline = time.monotonic() + 45
+    while (remaining := deadline - time.monotonic()) > 0:
+        nodes = collect_all_nodes(pid, max_seconds=remaining).get('nodes')
+        if nodes:
+            return nodes
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    raise RuntimeError('source1_zero_extracted_nodes')
 
 
 def accepted(label, result):
@@ -285,7 +337,7 @@ def publish_shared_nodes(client, nodes, log):
     log.info(f'source1 shared table readback verified nodes={verified}')
 
 
-def sync(client, node_table, region_table, log, helpers, nodes):
+def sync(client, node_table, region_table, log, helpers, nodes, *, shared_client=None):
     """All nodes in memory: probe, then scoped upsert to 表2/表3. No local data files."""
     if not node_table or not region_table:
         raise RuntimeError('missing_table_id')
@@ -320,6 +372,9 @@ def sync(client, node_table, region_table, log, helpers, nodes):
         # Full node config only when at least one target was accepted this round.
         if any(delays[label].get(name) for label in TARGETS):
             row['节点配置JSON'] = json.dumps(by_name[name], ensure_ascii=False, sort_keys=True)
+    valid_records = [record for record in records if record['fields']['存活']]
+    if not valid_records:
+        raise RuntimeError('source1_no_valid_nodes')
     hold = helpers.get('hold_writer_lock') if helpers else None
     lock_ctx = hold(log) if callable(hold) else contextlib.nullcontext()
     with lock_ctx:
@@ -334,7 +389,7 @@ def sync(client, node_table, region_table, log, helpers, nodes):
              ('节点配置JSON', helpers['FT_TEXT'], None),
              ('连续通过轮数', helpers['FT_NUMBER'], helpers['NUMBER_PROPERTY'])], log)
         ensure_latency_fields(client, node_table, log, helpers)
-        replace_scope(client, node_table, [record for record in records if record['fields']['存活']],
+        replace_scope(client, node_table, valid_records,
                                table_key='nodes', log=log,
                                upsert=helpers['upsert_records'])
         helpers['ensure_fields'](client, region_table,
@@ -351,9 +406,12 @@ def sync(client, node_table, region_table, log, helpers, nodes):
                                      table_key='gpt_regions', log=log,
                                      upsert=helpers['upsert_records'])
         _verify_candidates(region_saved, candidates)
+    if shared_client is not None:
+        publish_shared_nodes(shared_client, [by_name[record['fields']['节点名']]
+                                             for record in valid_records], log)
     # Counts cover only the current payload, never lingering rows from other rounds.
     report = {'path': LABEL, 'nodes': len(records), 'probed': len(results),
-              'alive': sum(bool(r['fields']['存活']) for r in records),
+              'alive': len(valid_records),
               'grok': sum(bool(r['fields']['Grok可用']) for r in records),
               'regions': sum(r['fields']['实际地区']!='未知' for r in records),
               'chatgpt': sum(bool(v) for v in delays['chatgpt'].values()), 'openai': sum(bool(v) for v in delays['openai'].values()),
@@ -370,6 +428,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pid', type=int,
                         help='source1 AtlasCore PID; auto-discovered via CIM when omitted')
+    parser.add_argument('--start-app', action='store_true',
+                        help='launch wmsxwd when absent and close the instance launched by this run')
     parser.add_argument('--env-file', default=defaults.env_file)
     parser.add_argument('--app-token', default=defaults.app_token)
     parser.add_argument('--state-file', default=defaults.state_file)
@@ -385,15 +445,12 @@ if __name__ == '__main__':
     app_token = h['resolve_app_token'](args.app_token, env)
     if not app_token:
         raise SystemExit('app_token_missing: FEISHU_BITABLE_APP_TOKEN (--app-token > env > --env-file)')
-    pid = args.pid if args.pid else find_core_pid()
-    nodes = collect_all_nodes(pid).get('nodes') or []
     shared_app_token = args.app_token or DEFAULT_SHARED_APP_TOKEN
     shared_client = provider_feishu.FeishuClient(app_id, app_secret, shared_app_token)
-    try:
-        publish_shared_nodes(shared_client, nodes, log)
-    except provider_feishu.FeishuError as exc:
-        raise SystemExit(f'source1_shared_publish_failed class={exc.kind}') from None
     client = h['FeishuClient'](app_id, app_secret, app_token, log)
     tables = h['load_state'](args.state_file).get('tables') or {}
-    sync(client, (tables.get('nodes') or {}).get('table_id'),
-         (tables.get('gpt_regions') or {}).get('table_id'), log, h, nodes)
+    with app_core(args.pid, start_app=args.start_app) as pid:
+        nodes = read_app_nodes(pid)
+        sync(client, (tables.get('nodes') or {}).get('table_id'),
+             (tables.get('gpt_regions') or {}).get('table_id'), log, h, nodes,
+             shared_client=shared_client)

@@ -21,7 +21,7 @@ OpenAI根地址421仅沿用现有网络可达探测口径，不代表模型调�
 不重载主配置、不切换当前源3；此阶段发布候选表，不将主入口切换到源1。
 
 每10分钟既有任务MihomoNinjaGrokFeishuSync继续运行原入口 `sync-feishu-bitable.py --ninja-only`。
-该入口负责源3与Ninja桌面。源1由独立任务 `MihomoWmsxwdFeishuSync` 每天北京时间13:30运行 `scripts/source1_independent.py`。任务使用当前登录用户的管理员权限定位 wmsxwd 进程，App 关闭或提取失败时当轮退出。源1节点沿用飞书通用的清理期限，默认7天。
+该入口负责源3与Ninja桌面。源1由独立任务 `MihomoWmsxwdFeishuSync` 每天北京时间13:30运行 `scripts/source1_independent.py --start-app`。任务用当前登录用户的管理员权限定位 wmsxwd 内核。App 未启动时自动打开并等待内核和节点就绪，任务结束时关闭由自己打开的实例。已经打开的 App 供任务直接读取，随后继续运行。只有通过检测的节点会写入飞书两张节点表，并回读核对配置。源1节点沿用飞书通用的清理期限，默认7天。
 
 手动运行源1：`scripts/run-source1-readonly-extract.ps1`（管理员终端）。默认与 `-All` 都是直连飞书的内存同步，标准入口不写任何本地数据；`-Diagnostics -SampleRegion US` 保留旧的单节点只读诊断（写提取目录）。拒绝自动提权；Windows 拒绝访问时按提示用管理员终端重跑。
 无本地结果文件；last-probes.json、last-sync.json、gpt-history.json、候选文件均不再产出。stdout是唯一输出（汇总计数仅覆盖本轮payload，不打印节点配置）。

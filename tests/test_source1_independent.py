@@ -7,6 +7,34 @@ from node_ops.runner import entries_from_rows
 from node_ops.feishu import upsert_node_rows
 
 
+def test_auto_launch_closes_only_the_app_started_by_the_run(monkeypatch):
+    process = object()
+    replies = iter(([], [], [17]))
+    monkeypatch.setattr(s1, 'installed_pids', lambda executable: next(replies))
+    monkeypatch.setattr(s1.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(s1.subprocess, 'Popen', lambda *args, **kwargs: process)
+    stopped = []
+    monkeypatch.setattr(s1, 'stop_started_app', stopped.append)
+    with s1.app_core(None, start_app=True) as pid:
+        assert pid == 17
+        assert stopped == []
+    assert stopped == [process]
+
+
+def test_existing_app_is_not_closed(monkeypatch):
+    monkeypatch.setattr(s1, 'installed_pids', lambda executable: [17])
+    monkeypatch.setattr(s1, 'stop_started_app', lambda process: pytest.fail('existing process closed'))
+    with s1.app_core(None, start_app=True) as pid:
+        assert pid == 17
+
+
+def test_new_core_can_take_time_to_load_its_nodes(monkeypatch):
+    replies = iter(({'exported': 0}, {'nodes': [{'name': 'ready'}]}))
+    monkeypatch.setattr(s1, 'collect_all_nodes', lambda pid, max_seconds: next(replies))
+    monkeypatch.setattr(s1.time, 'sleep', lambda seconds: None)
+    assert s1.read_app_nodes(17) == [{'name': 'ready'}]
+
+
 def test_status_not_delay_controls_success():
     assert not s1.accepted('grok', {'exit':0, 'status':403, 'ms':500})
     assert s1.accepted('chatgpt', {'exit':0, 'status':200, 'ms':500})
