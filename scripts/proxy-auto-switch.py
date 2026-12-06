@@ -51,7 +51,9 @@ import re
 import statistics
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -234,10 +236,86 @@ def api_json(method: str, url: str, body: dict | None = None, token: str | None 
         return json.loads(raw) if raw.strip() else {}
 
 
+_PROVIDER_INDEX: dict[str, str] | None = None
+_PROVIDER_INDEX_LOCK = threading.Lock()
+
+
+def _last_delay(history: object) -> int | None:
+    if not isinstance(history, list) or not history:
+        return None
+    row = history[-1]
+    value = row.get("delay") if isinstance(row, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _provider_index(api: str, token: str | None = None) -> dict[str, str]:
+    """Map a file-provider node name to its provider.
+
+    File-provider nodes are not registered under ``/proxies`` on v1.19.28, so
+    ``/proxies/{name}/delay`` answers 404 for them. They are still usable as
+    route members; their health only exists on the provider endpoints. Only
+    ``vehicleType == File`` providers are indexed: the Compatible vehicle is
+    the inline-proxy/group view and never holds these standalone nodes.
+    """
+    global _PROVIDER_INDEX
+    with _PROVIDER_INDEX_LOCK:
+        if _PROVIDER_INDEX is not None:
+            return _PROVIDER_INDEX
+        index: dict[str, str] = {}
+        try:
+            payload = api_json("GET", f"{api}/providers/proxies", token=token, timeout=8)
+        except Exception:
+            # Do not cache a transient failure: the next candidate may retry.
+            return {}
+        for provider, entry in (payload.get("providers") or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("vehicleType") or "").lower() != "file":
+                continue
+            for proxy in entry.get("proxies") or []:
+                node = proxy.get("name") if isinstance(proxy, dict) else None
+                if isinstance(node, str) and node:
+                    index.setdefault(node, provider)
+        _PROVIDER_INDEX = index
+        return index
+
+
+def _provider_delay(api: str, name: str, target: str,
+                    token: str | None = None) -> int | None:
+    """Delay for a file-provider node read from its provider health state."""
+    provider = _provider_index(api, token).get(name)
+    if not provider:
+        return None
+    try:
+        state = api_json(
+            "GET",
+            f"{api}/providers/proxies/{urllib.parse.quote(provider, safe='')}"
+            f"/{urllib.parse.quote(name, safe='')}",
+            token=token, timeout=8)
+    except Exception:
+        return None
+    if not isinstance(state, dict):
+        return None
+    health = (state.get("extra") or {}).get(target)
+    if isinstance(health, dict) and health.get("alive") is True:
+        value = _last_delay(health.get("history"))
+        if value:
+            return value
+    # No per-target history (the provider health check uses its own URL), so
+    # fall back to the provider health check itself: it is the only signal
+    # mihomo keeps for this node.
+    if state.get("alive") is True:
+        return _last_delay(state.get("history"))
+    return None
+
+
 def request_delay(api: str, name: str, target: str, timeout_ms: int,
                   token: str | None = None) -> int | None:
     query = urllib.parse.urlencode({"url": target, "timeout": str(timeout_ms), "expected": "200"})
-    endpoint = f"{api}/proxies/{urllib.parse.quote(name, safe='')}/delay?{query}"
+    quoted = urllib.parse.quote(name, safe="")
+    endpoint = f"{api}/proxies/{quoted}/delay?{query}"
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     request = urllib.request.Request(endpoint, headers=headers)
     try:
@@ -247,11 +325,16 @@ def request_delay(api: str, name: str, target: str, timeout_ms: int,
         # Mihomo can return a positive delay even when expected-status failed.
         # Its fallback decision uses the per-URL state, not the global alive bit.
         state_request = urllib.request.Request(
-            f"{api}/proxies/{urllib.parse.quote(name, safe='')}", headers=headers)
+            f"{api}/proxies/{quoted}", headers=headers)
         with urllib.request.urlopen(state_request, timeout=5) as response:
             state = json.loads(response.read().decode("utf-8", "replace"))
         health = (state.get("extra") or {}).get(target) or {}
         return value if value > 0 and health.get("alive") is True else None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            # A file-provider node is not under /proxies; read the provider.
+            return _provider_delay(api, name, target, token)
+        return None
     except Exception:
         return None
 
