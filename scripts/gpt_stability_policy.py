@@ -14,8 +14,12 @@ Design rules (REV1):
   Stability means ``stable_rounds`` consecutive alive rounds.
 * Cross-region candidates never move on their own: the decision is
   ``needs_confirmation`` and carries no target, so the caller cannot PUT.
-* An unknown region, a missing current node or a suspect probe round is never
-  guessed around: the policy holds (or reports ``probe_suspect``).
+* A current node outside the allowed regions (US/SG/JP) is corrected at once:
+  the fastest node of the highest allowed region wins (US, then SG, then JP),
+  no matter whether the foreign current is healthy.  The source-3 bridge keeps
+  the old unknown-region hold so that path is not yanked away.
+* A missing current node or a suspect probe round is never guessed around:
+  the policy holds (or reports ``probe_suspect``).
 """
 
 from __future__ import annotations
@@ -30,15 +34,22 @@ MISSING_DELAY = 10 ** 12
 
 ACTION_HOLD = "hold"
 ACTION_SWITCH_SAME_REGION = "switch_same_region"
+ACTION_FORCE_REGION = "force_region"
 ACTION_NEEDS_CONFIRMATION = "needs_confirmation"
 ACTION_PROBE_SUSPECT = "probe_suspect"
 
 ACTIONS = frozenset({
     ACTION_HOLD,
     ACTION_SWITCH_SAME_REGION,
+    ACTION_FORCE_REGION,
     ACTION_NEEDS_CONFIRMATION,
     ACTION_PROBE_SUSPECT,
 })
+
+# GPT may only egress through these regions, in this order.
+REGION_PRIORITY = {"US": 0, "SG": 1, "JP": 2}
+ALLOWED_REGIONS = frozenset(REGION_PRIORITY)
+SOURCE3_BRIDGE = "源3独立GPT"
 
 
 @dataclass(frozen=True)
@@ -195,6 +206,27 @@ def _rank(history: Mapping[str, Sequence[Sample]], node: NodeSnapshot,
     return (MISSING_DELAY if value is None else value, node.name)
 
 
+def _best_allowed(nodes: Sequence[NodeSnapshot],
+                  history: Mapping[str, Sequence[Sample]],
+                  policy: PolicyConfig, now: dt.datetime,
+                  current: str | None) -> tuple[NodeSnapshot, str] | None:
+    """Fastest node in the highest allowed region (US, then SG, then JP)."""
+    best: tuple[tuple[int, tuple[int, str]], NodeSnapshot, str] | None = None
+    for node in nodes:
+        if node.name == current or not node.alive or not node.readback_ok:
+            continue
+        region = region_key(node.region)
+        priority = REGION_PRIORITY.get(region) if region is not None else None
+        if priority is None:
+            continue
+        key = (priority, _rank(history, node, policy, now))
+        if best is None or key < best[0]:
+            best = (key, node, region)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
 def decide(snapshot: RoundSnapshot, history: Mapping[str, Sequence[Sample]],
            policy: PolicyConfig, now: dt.datetime) -> Decision:
     """Pure GPT decision. No network, no mutation, no clock reads."""
@@ -217,8 +249,19 @@ def decide(snapshot: RoundSnapshot, history: Mapping[str, Sequence[Sample]],
         return Decision(ACTION_HOLD, current, None, None, "hold_current_missing")
 
     cur_region = region_key(cur.region)
-    if cur_region is None:
-        return Decision(ACTION_HOLD, current, None, None, "hold_region_unknown")
+    if cur_region not in ALLOWED_REGIONS and current != SOURCE3_BRIDGE:
+        # Anchored outside US/SG/JP (for example HK): correct it now instead of
+        # keeping a healthy-but-off-policy exit.
+        if not cur.readback_ok:
+            return Decision(ACTION_HOLD, current, None, None,
+                            "hold_readback_unverified")
+        chosen = _best_allowed(nodes, history, policy, now, current)
+        if chosen is None:
+            return Decision(ACTION_HOLD, current, None, None,
+                            "hold_region_unknown")
+        target, region = chosen
+        return Decision(ACTION_FORCE_REGION, current, target.name, region,
+                        "force_allowed_region")
 
     if not cur.readback_ok:
         return Decision(ACTION_HOLD, current, None, None, "hold_readback_unverified")

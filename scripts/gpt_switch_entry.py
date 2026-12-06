@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from gpt_stability_policy import (
+    ACTION_FORCE_REGION,
     ACTION_SWITCH_SAME_REGION,
     Decision,
     NodeSnapshot,
@@ -305,7 +306,7 @@ def _run_locked(group: str, controller, store, clock, policy: PolicyConfig
     put = False
     readback: str | None = None
 
-    if decision.action == ACTION_SWITCH_SAME_REGION and decision.target:
+    if decision.action in (ACTION_SWITCH_SAME_REGION, ACTION_FORCE_REGION) and decision.target:
         before = controller.selected(group)
         if before != decision.current:
             # Someone moved the group between our probe and our write.
