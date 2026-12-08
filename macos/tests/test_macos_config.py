@@ -754,6 +754,27 @@ def test_cursor_web_exact_route_and_optional_providers():
         assert rules.index(rule) < rules.index(config.CURSOR_WEB_RULE)
 
 
+def test_cursor_auth_routes_probe_the_sign_in_endpoint():
+    document = yaml.safe_load(_render_valid("tun"))
+    groups = {group["name"]: group for group in document["proxy-groups"]}
+    auth = groups["CURSOR-AUTH"]
+    assert auth["url"] == "https://authenticate.cursor.sh/"
+    assert auth["expected-status"] == 200
+    assert auth["proxies"] == ["REJECT"]
+    assert auth["use"] == ["cursor-gateway", "cursor-web-node-valid"]
+    rules = document["rules"]
+    for host in (
+        "auth.cursor.com",
+        "authenticate.cursor.sh",
+        "authenticator.cursor.sh",
+        "authentication.cursor.sh",
+        "prod.authentication.cursor.sh",
+    ):
+        assert config._first_domain_rule(rules, host)[1] == f"DOMAIN,{host},CURSOR-AUTH"
+    assert config._first_domain_rule(rules, "api2.cursor.sh")[1] == "DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP"
+    assert config._first_domain_rule(rules, "www.cursor.com")[1] == "DOMAIN-SUFFIX,cursor.com,CURSOR"
+
+
 def test_cursor_web_source1_only_keeps_old_routes_isolated():
     document = yaml.safe_load(
         config.render(
@@ -906,7 +927,11 @@ def test_valid_nodes_mode_switches_gpt_and_us_fast_to_the_valid_pool():
     assert us_fast["filter"] == config.US_FILTER, "the strict US filter is unchanged"
 
     for name in config.GROKBOT_PROBES:
-        assert groups[name]["use"] == [config.VALID_PROVIDER_NAME, "subscription"]
+        group = groups[name]
+        assert group["type"] == "select", "assignment mode pins a verified GROKBOT exit"
+        assert group["proxies"] == ["REJECT"], "cold load fails closed"
+        assert group["use"] == [config.VALID_PROVIDER_NAME]
+        assert "url" not in group and "empty-fallback" not in group
 
     # the region subgroups keep drawing from the subscription pool
     for name in ("GPT-US", "GPT-SG", "GPT-JP"):

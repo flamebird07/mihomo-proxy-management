@@ -2,10 +2,15 @@
 
 Runs as root on a short ``StartInterval`` and publishes the whitelisted
 diagnostics document (:mod:`mpm_macos.diagnostics`) that non-root
-``status`` / ``health`` / ``groups`` consume.  It talks only to the loopback
-controller's read-only endpoints - never to a proxy probe endpoint - and it
-never prints anything that could carry a secret, a node name or an exception
-body.
+``status`` / ``health`` / ``groups`` consume.  Collection talks only to the
+loopback controller's read-only endpoints - never to a proxy probe endpoint -
+and it never prints anything that could carry a secret, a node name or an
+exception body.
+
+After the document is published, two best-effort hooks run: if a pinned GPT or
+GROKBOT exit stopped answering, the verified switch is re-run immediately
+instead of waiting for the hourly node pipeline.  The hooks never change the
+published document or the exit code, and they back off while nothing verifies.
 """
 
 from __future__ import annotations
@@ -18,7 +23,7 @@ from typing import Callable
 from mpm_common.errors import FailClosed
 from mpm_common.sanitize import HOST
 
-from . import context as context_mod, diagnostics
+from . import context as context_mod, diagnostics, node_pipeline
 
 SNAPSHOT_INTERVAL_ENV = "MPM_SNAPSHOT_INTERVAL_SECONDS"
 SNAPSHOT_INTERVAL_DEFAULT = 60
@@ -48,6 +53,29 @@ def _failure(say: Callable[[str], None]) -> int:
     return EXIT_FAILED
 
 
+def _heal_gpt(ctx, say: Callable[[str], None]) -> None:
+    """Best effort: a dead pinned GPT exit is re-verified right away."""
+    try:
+        chosen = node_pipeline.heal_gpt(ctx.layout, say=say)
+    except Exception:  # noqa: BLE001 - never fail the snapshot over the hook
+        say("snapshot: gpt heal skipped")
+        return
+    if chosen:
+        say("snapshot: gpt re-verified")
+
+
+def _heal_grokbot(ctx, say: Callable[[str], None]) -> None:
+    """Best effort: a dead pinned GROKBOT exit is re-verified right away."""
+    try:
+        selected = node_pipeline.heal_grokbot(ctx.layout, say=say)
+    except Exception:  # noqa: BLE001 - never fail the snapshot over the hook
+        say("snapshot: grokbot heal skipped")
+        return
+    verified = [name for name, node in (selected or {}).items() if node]
+    if verified:
+        say("snapshot: grokbot re-verified=" + ",".join(sorted(verified)))
+
+
 def run_snapshot(ctx, *, say: Callable[[str], None] = print) -> int:
     """One launchd tick: collect and atomically publish the snapshot."""
     try:
@@ -67,6 +95,8 @@ def run_snapshot(ctx, *, say: Callable[[str], None] = print) -> int:
         + " state="
         + document["health"]["state"]
     )
+    _heal_gpt(ctx, say)
+    _heal_grokbot(ctx, say)
     return EXIT_OK
 
 

@@ -2233,6 +2233,34 @@ def _ensure_gpt_allocation(ctx: Context, report: Report) -> bool:
     return False
 
 
+def _ensure_grokbot_allocation(ctx: Context, report: Report) -> bool:
+    """Re-pin the GROKBOT groups right after a core (re)load; best effort.
+
+    Assignment mode renders them as verified selectors whose cold member is
+    REJECT, so without this step Grok Bot stays offline until the next
+    hourly tick.  The pick itself is a double live-endpoint probe, never a
+    claim from the node name.
+    """
+    if not os.path.isfile(ctx.layout.valid_provider_file):
+        return True
+    try:
+        selected = node_pipeline_mod.ensure_grokbot_exit(ctx.layout, say=report.add)
+    except Exception as exc:  # noqa: BLE001 - the core is healthy; only GROKBOT is affected
+        report.warn("GROKBOT exit selection failed: " + sanitize(str(exc))[:200])
+        return False
+    verified = {name: node for name, node in (selected or {}).items() if node}
+    if verified:
+        report.add("GROKBOT exit verified: " + ", ".join(
+            f"{name}->{node}" for name, node in verified.items()
+        ))
+        return True
+    report.warn(
+        "GROKBOT exit could not be verified; the groups keep their current "
+        "member (the next node-pipeline tick retries)"
+    )
+    return False
+
+
 def start(
     ctx: Context,
     *,
@@ -2347,8 +2375,12 @@ def start(
             if not _ensure_gpt_allocation(ctx, report):
                 report.status = "DEGRADED"
                 report.exit_code = int(ExitCode.NOT_READY)
+            if not _ensure_grokbot_allocation(ctx, report):
+                report.status = "DEGRADED"
+                report.exit_code = int(ExitCode.NOT_READY)
         elif re_pin_gpt:
             _ensure_gpt_allocation(ctx, report)
+            _ensure_grokbot_allocation(ctx, report)
         return report
 
     # An unfinished proxy transaction (from an older mixed session) is
@@ -2364,6 +2396,7 @@ def start(
         mixed = _start_mixed(ctx, report, quiet=quiet, health_guard=health_guard)
         if re_pin_gpt and mixed.status != "FAILED":
             _ensure_gpt_allocation(ctx, mixed)
+            _ensure_grokbot_allocation(ctx, mixed)
         return mixed
 
     before = ctx.tun()
@@ -2441,6 +2474,7 @@ def start(
         report.add("LaunchDaemon disabled: the next boot starts with Nextin, not mihomo")
     if re_pin_gpt:
         _ensure_gpt_allocation(ctx, report)
+        _ensure_grokbot_allocation(ctx, report)
     return report
 
 

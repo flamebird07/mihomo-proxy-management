@@ -325,7 +325,10 @@ rules:
 
   # Grok Bot 后端须优先于 Cursor 的域名后缀规则。
   - DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP
+  - DOMAIN,api3.cursor.sh,GROKBOT-DESKTOP
+  - DOMAIN,metrics.cursor.sh,GROKBOT
   - DOMAIN,api.origin.cursor.com,GROKBOT-ORIGIN
+  - DOMAIN,downloads.cursor.com,GROKBOT-DESKTOP
 
   # api5 精确域须优先于 cursor.sh 后缀及一切宽规则。
   - DOMAIN,agentn.global.api5.cursor.sh,CURSOR-AGENTN

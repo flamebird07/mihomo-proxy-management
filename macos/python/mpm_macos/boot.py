@@ -268,6 +268,40 @@ def ensure_gpt_exit(
         )
 
 
+def ensure_grokbot_exit(
+    ctx: lifecycle.Context,
+    report: lifecycle.Report,
+    *,
+    runner: Callable[..., dict[str, str | None]] | None = None,
+) -> None:
+    """Give the GROKBOT groups a verified exit after the core is in charge.
+
+    The groups cold-load on REJECT and only the node pipeline pins a verified
+    member, so without this step a reboot leaves Grok Bot offline until the
+    next hourly tick.  A failed pick only warns: the core stays in charge.
+    """
+    if not os.path.isfile(ctx.layout.valid_provider_file):
+        return
+    choose = runner or node_pipeline_mod.ensure_grokbot_exit
+    try:
+        selected = choose(ctx.layout, say=report.add)
+    except Exception as exc:  # noqa: BLE001 - never fail the switch over one group
+        report.warn("GROKBOT exit selection failed: " + sanitize(str(exc))[:200])
+        return
+    verified = {
+        name: node for name, node in (selected or {}).items() if node
+    }
+    if verified:
+        report.add("GROKBOT exit verified: " + ", ".join(
+            f"{name}->{node}" for name, node in verified.items()
+        ))
+    else:
+        report.warn(
+            "GROKBOT exit could not be verified; the groups keep their current "
+            "member (the next node-pipeline tick retries)"
+        )
+
+
 def boot_switch(
     ctx: lifecycle.Context,
     *,
@@ -279,6 +313,7 @@ def boot_switch(
     network_deadline: float | None = None,
     vpn_name: str | None = None,
     gpt_runner: Callable[..., str | None] | None = None,
+    grokbot_runner: Callable[..., dict[str, str | None]] | None = None,
 ) -> lifecycle.Report:
     """Run the boot entry: wait, then the same root flow as ``mpm-switch mihomo``."""
     report = lifecycle.Report(command="switch")
@@ -418,6 +453,7 @@ def boot_switch(
         # whose default member is AUTO-FOREIGN, so it needs the verified pick
         # here or GPT rides the fastest (often blocked) exit for an hour.
         ensure_gpt_exit(ctx, report, runner=gpt_runner)
+        ensure_grokbot_exit(ctx, report, runner=grokbot_runner)
     return report
 
 

@@ -430,6 +430,10 @@ def test_live_install_retries_rejected_reload_then_repins_gpt(tmp_path, monkeypa
 
     monkeypatch.setattr(lifecycle.node_pipeline_mod, "_reload_core", reload_core)
     monkeypatch.setattr(lifecycle.node_pipeline_mod, "ensure_gpt_exit", ensure_gpt)
+    monkeypatch.setattr(
+        lifecycle.node_pipeline_mod, "ensure_grokbot_exit",
+        lambda layout, *, say: {"GROKBOT": "verified exit"},
+    )
     Path(ctx.layout.valid_provider_file).write_text("proxies: []\n", encoding="utf-8")
 
     first = lifecycle.install(ctx, quiet=True)

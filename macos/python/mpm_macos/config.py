@@ -159,14 +159,25 @@ def cursor_provider_names() -> tuple[str, ...]:
 
 
 #: Narrowly-scoped exact homepage fallback.  ``DOMAIN,cursor.com,CURSOR-WEB``
-#: precedes the broad ``DOMAIN-SUFFIX,cursor.com,CURSOR`` rule; every other
-#: Cursor host keeps the original CURSOR route.  The web pool always draws from
+#: precedes the broad ``DOMAIN-SUFFIX,cursor.com,CURSOR`` rule. The web pool draws from
 #: ``cursor-gateway`` first, then optionally from the measured/valid and
 #: source-1 file pools when those are declared.  The two optional file
 #: providers rename their members with an extra suffix so nodes shared with the
 #: general pools cannot collide in the joined member list.
 CURSOR_WEB_GROUP = "CURSOR-WEB"
 CURSOR_WEB_RULE = "DOMAIN,cursor.com,CURSOR-WEB"
+
+# The homepage and login endpoints can fail independently on the same node.
+CURSOR_AUTH_GROUP = "CURSOR-AUTH"
+CURSOR_AUTH_HOSTS = (
+    "auth.cursor.com",
+    "authenticate.cursor.sh",
+    "authenticator.cursor.sh",
+    "authentication.cursor.sh",
+    "prod.authentication.cursor.sh",
+)
+CURSOR_AUTH_RULES = tuple(f"DOMAIN,{host},{CURSOR_AUTH_GROUP}" for host in CURSOR_AUTH_HOSTS)
+CURSOR_AUTH_URL = "https://authenticate.cursor.sh/"
 CURSOR_WEB_LEAVES = (f"{CURSOR_WEB_GROUP}-US", f"{CURSOR_WEB_GROUP}-JP", f"{CURSOR_WEB_GROUP}-OTHER")
 CURSOR_WEB_PROBE_INTERVAL = 30
 CURSOR_WEB_VALID_PROVIDER = "cursor-web-node-valid"
@@ -191,6 +202,22 @@ def cursor_web_leaf_use(*, valid_nodes: bool, source1_supplement: bool) -> list[
     if source1_supplement:
         use.append(CURSOR_WEB_SOURCE1_PROVIDER)
     return use
+
+
+def _cursor_auth_group(providers: list[str]) -> dict[str, Any]:
+    return {
+        "name": CURSOR_AUTH_GROUP,
+        "type": "fallback",
+        "use": providers,
+        "proxies": [FAIL_CLOSED_MEMBER],
+        "empty-fallback": "REJECT",
+        "url": CURSOR_AUTH_URL,
+        "expected-status": 200,
+        "interval": 30,
+        "timeout": 8000,
+        "lazy": False,
+        "max-failed-times": 3,
+    }
 
 #: mihomo's provider ``interval`` is in **seconds**; the operator input is in
 #: minutes and one hour is the floor (a 60-second refresh hammered the
@@ -259,11 +286,20 @@ GLOBAL_MEMBERS = [
     "DIRECT",
 ]
 GPT_MEMBERS = ["GPT-US", "GPT-SG", "GPT-JP"]
+#: Cursor-suffix hosts that belong to Grok Bot and must reach a verified
+#: GROKBOT group instead of the Cursor pool (which can be empty).  The audit
+#: allows exactly these exceptions to the CURSOR-only suffix rule.
+GROKBOT_CURSOR_ROUTES = {
+    "api2.cursor.sh": "GROKBOT-DESKTOP",
+    "api3.cursor.sh": "GROKBOT-DESKTOP",
+    "metrics.cursor.sh": "GROKBOT",
+    "api.origin.cursor.com": "GROKBOT-ORIGIN",
+    "downloads.cursor.com": "GROKBOT-DESKTOP",
+}
 GROKBOT_RULES = (
     "DOMAIN-SUFFIX,x.ai,GROKBOT-API",
     "DOMAIN-SUFFIX,grok.com,GROKBOT",
-    "DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP",
-    "DOMAIN,api.origin.cursor.com,GROKBOT-ORIGIN",
+    *(f"DOMAIN,{host},{target}" for host, target in GROKBOT_CURSOR_ROUTES.items()),
 )
 
 _PLACEHOLDER = re.compile(r"__[A-Z0-9_]+__")
@@ -609,17 +645,29 @@ def _apply_proxy_groups(
         },
     )
 
-    if valid_nodes:
-        for group in groups:
-            if group.get("name") in GROKBOT_PROBES:
-                group["use"] = [VALID_PROVIDER_NAME, *group["use"]]
-
     # Only the web GROKBOT groups move to the live homepage probe.  The
     # desktop/API/origin groups keep the endpoints measured on 2026-11-29.
     for group in groups:
         if group.get("name") in GROKBOT_WEB_GROUPS:
             group["url"] = GROKBOT_URL
             group["expected-status"] = 200
+
+    if valid_nodes:
+        # Assignment mode: GROKBOT becomes a verified selector, exactly like
+        # GPT.  A fallback/url-test group trusts its own single probe, so a
+        # node that answers the probe but cannot carry real traffic kept the
+        # Grok Bot path broken (2026-12-08).  The node-pipeline switch probes
+        # each candidate's live endpoint twice before pinning it; a cold load
+        # fails closed on REJECT until that verified pick lands.
+        for group in groups:
+            if group.get("name") in GROKBOT_PROBES:
+                group["type"] = "select"
+                group["proxies"] = [FAIL_CLOSED_MEMBER]
+                group["use"] = [VALID_PROVIDER_NAME]
+                for key in ("filter", "empty-fallback", "url", "expected-status",
+                            "interval", "timeout", "lazy", "max-failed-times",
+                            "tolerance"):
+                    group.pop(key, None)
 
     gpt_groups = [
         _region_group("GPT-US", "US", url=GPT_URL, interval=300, timeout=8000),
@@ -732,6 +780,7 @@ def _apply_proxy_groups(
         valid_nodes=valid_nodes,
         source1_supplement=bool(source1_supplement_path),
     )
+    _replace_group(groups, _cursor_auth_group(web_use))
     for leaf, region in zip(CURSOR_WEB_LEAVES, ("US", "JP", "OTHER")):
         payload = {
             "name": leaf,
@@ -798,9 +847,9 @@ def _apply_rules(document: dict[str, Any]) -> None:
         )
     cleaned[anchor:anchor] = [*GPT_RULES, "DOMAIN-SUFFIX,muse.ai,US-FAST"]
 
-    # The exact homepage rule must win over the broader Cursor suffix route.
-    # Remove any stale copy so a re-render cannot duplicate it.
-    cleaned = [rule for rule in cleaned if rule != CURSOR_WEB_RULE]
+    # The exact browser routes must win over the broader Cursor suffix rules.
+    browser_rules = (CURSOR_WEB_RULE, *CURSOR_AUTH_RULES)
+    cleaned = [rule for rule in cleaned if rule not in browser_rules]
     suffix_index = next(
         (
             index
@@ -809,7 +858,7 @@ def _apply_rules(document: dict[str, Any]) -> None:
         ),
         len(cleaned),
     )
-    cleaned.insert(suffix_index, CURSOR_WEB_RULE)
+    cleaned[suffix_index:suffix_index] = browser_rules
     document["rules"] = cleaned
 
 
@@ -865,6 +914,7 @@ _FIRST_MATCH_EXPECTATIONS = {
     "agentn.global.api5.cursor.sh": CURSOR_EXACT_RULES[0],
     "api5.cursor.sh": CURSOR_EXACT_RULES[1],
     "cursor.com": CURSOR_WEB_RULE,
+    **dict(zip(CURSOR_AUTH_HOSTS, CURSOR_AUTH_RULES)),
     "api2.cursor.sh": "DOMAIN,api2.cursor.sh,GROKBOT-DESKTOP",
     "api.origin.cursor.com": "DOMAIN,api.origin.cursor.com,GROKBOT-ORIGIN",
 }
@@ -881,6 +931,8 @@ _CURSOR_SAMPLE_HOSTS = (
     "cursor-auth.com",
     "cursorvm.com",
     "api.origin.cursor.com",
+    "api3.cursor.sh",
+    "downloads.cursor.com",
 )
 
 #: Positive allowlists for the rendered rule list (P0-3).  Anything outside
@@ -902,6 +954,10 @@ EXACT_DOMAINS = frozenset(
         "agentn.global.api5.cursor.sh",
         "api.chatgpt.com",
         "cursor.com",
+        *CURSOR_AUTH_HOSTS,
+        "api3.cursor.sh",
+        "metrics.cursor.sh",
+        "downloads.cursor.com",
     }
 )
 
@@ -1026,7 +1082,14 @@ def _audit_rules(rules: list[str], groups: dict[str, dict[str, Any]], require) -
                 require(target == required, f"rules[{index}] {value} must route {required}")
             if any(value == domain or value.endswith("." + domain) or domain.endswith("." + value)
                    for domain in _cursor_suffix_domains()):
-                require(target == "CURSOR", f"rules[{index}] overlapping Cursor suffix must target CURSOR")
+                grokbot_target = GROKBOT_CURSOR_ROUTES.get(value)
+                if grokbot_target:
+                    require(
+                        target == grokbot_target,
+                        f"rules[{index}] {value} must route {grokbot_target}",
+                    )
+                else:
+                    require(target == "CURSOR", f"rules[{index}] overlapping Cursor suffix must target CURSOR")
         elif head.startswith("IP-CIDR"):
             try:
                 network = ipaddress.ip_network(value, strict=False)
@@ -1544,8 +1607,7 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         "a cursor provider must not share the subscription provider's cache file",
     )
 
-    # ---- CURSOR-WEB: exact cursor.com homepage fallback -----------------
-    # Only DOMAIN,cursor.com uses this pool; every other host keeps CURSOR.
+    # ---- Separate probe results for the Cursor homepage and sign-in ----
     web_url, web_status, _web_probe = CURSOR_PROBES["CURSOR"]
     declared_web = {name for name, _suffix in CURSOR_WEB_PROVIDERS if name in declared}
     expected_web = set()
@@ -1560,6 +1622,10 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
     web_use = cursor_web_leaf_use(
         valid_nodes=VALID_PROVIDER_NAME in declared,
         source1_supplement="source1-local" in declared,
+    )
+    require(
+        groups.get(CURSOR_AUTH_GROUP) == _cursor_auth_group(web_use),
+        f"{CURSOR_AUTH_GROUP} must use the auth endpoint and approved Cursor providers",
     )
     web_group = groups.get(CURSOR_WEB_GROUP)
     require(isinstance(web_group, dict), f"missing proxy group {CURSOR_WEB_GROUP}")
@@ -1709,21 +1775,44 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         require(gpt.get("interval") == 300, "GPT interval must be 300")
         require(gpt.get("max-failed-times") == 3, "GPT max-failed-times must be 3")
 
-    grokbot_sources = [VALID_PROVIDER_NAME, *provider_group_sources] if valid_nodes else provider_group_sources
+    grokbot_sources = [VALID_PROVIDER_NAME] if valid_nodes else provider_group_sources
     for name, (url, status) in GROKBOT_PROBES.items():
         group = groups.get(name)
         require(isinstance(group, dict), f"missing proxy group {name}")
-        require(group.get("type") == "fallback", f"{name} must be a fallback group")
-        require("proxies" not in group, f"{name} must use individual provider nodes")
+        if valid_nodes:
+            # Assignment mode: the verified selector the pipeline pins.
+            require(group.get("type") == "select", f"{name} must be the verified selector")
+            require(
+                group.get("proxies") == [FAIL_CLOSED_MEMBER],
+                f"{name} must cold-load on {FAIL_CLOSED_MEMBER}",
+            )
+            require(
+                "url" not in group and "empty-fallback" not in group,
+                f"{name} selector must not fall back to its own probe",
+            )
+        else:
+            require(group.get("type") == "fallback", f"{name} must be a fallback group")
+            require(
+                "proxies" not in group,
+                f"{name} must use individual provider nodes",
+            )
+            require(
+                group.get("empty-fallback") == "REJECT",
+                f"{name} must reject an empty pool",
+            )
+            require(group.get("url") == url, f"{name} url must be {url}")
+            require(
+                group.get("expected-status") == status,
+                f"{name} expected-status changed",
+            )
+            require(group.get("interval") == 300, f"{name} interval must be 300")
+            require(group.get("timeout") == 8000, f"{name} timeout must be 8000")
+            require(group.get("lazy") is False, f"{name} must not be lazy")
+            require(
+                group.get("max-failed-times") == 3,
+                f"{name} max-failed-times must be 3",
+            )
         require(group.get("use") == grokbot_sources, f"{name} provider list changed")
-        require(group.get("filter") == GROKBOT_FILTER, f"{name} node ordering changed")
-        require(group.get("empty-fallback") == "REJECT", f"{name} must reject an empty pool")
-        require(group.get("url") == url, f"{name} url must be {url}")
-        require(group.get("expected-status") == status, f"{name} expected-status changed")
-        require(group.get("interval") == 300, f"{name} interval must be 300")
-        require(group.get("timeout") == 8000, f"{name} timeout must be 8000")
-        require(group.get("lazy") is False, f"{name} must not be lazy")
-        require(group.get("max-failed-times") == 3, f"{name} max-failed-times must be 3")
     for name in ("GROKBOT-US", "GROKBOT-SG", "GROKBOT-JP"):
         subgroup = groups.get(name)
         require(isinstance(subgroup, dict), f"missing proxy group {name}")
@@ -1788,6 +1877,9 @@ def audit(text: str, *, mode: str, secret: str | None = None, valid_nodes: bool 
         web_rule_index < cursor_rule_index,
         f"{CURSOR_WEB_RULE} must precede the CURSOR suffix rules",
     )
+    for rule in CURSOR_AUTH_RULES:
+        require(rules.count(rule) == 1, f"{rule} must appear exactly once")
+        require(rules.index(rule) < cursor_rule_index, f"{rule} must precede the CURSOR suffix rules")
 
     gpt_positions = []
     for rule in GPT_RULES:

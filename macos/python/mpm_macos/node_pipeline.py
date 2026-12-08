@@ -417,6 +417,11 @@ _AD_NODE_NAME = re.compile(r"★|官网|招募|防丢失|网不通|更新订阅|
 _GPT_UNSUPPORTED_NAME = re.compile(
     r"香港|🇭🇰|\bHK\b|俄罗斯|🇷🇺|\bRU\b|伊朗|🇮🇷|\bIR\b|朝鲜|🇰🇵", re.IGNORECASE)
 _GPT_REGIONS = ("US", "SG", "JP")
+#: The GPT group-delay timeout.  A member reported at exactly this value did
+#: not answer in time, so it must not win the rescue even if a later trace
+#: probe eventually succeeds (2026-12-08: a 3000ms US exit passed the slow
+#: probe and left ChatGPT feeling offline until it was re-pinned).
+_GPT_DELAY_LIMIT_MS = 3000
 #: Selector members that are not real provider nodes: built-in outbounds,
 #: synthetic groups and the safe cold-load default.  A current member in this
 #: set is never sticky; it is always eligible for a verified rescue.
@@ -429,6 +434,30 @@ _GPT_BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
 _GPT_BLOCK_MARKERS = (b"_cf_chl_opt",
                       b"<title>just a moment", b"<title>attention required",
                       b"unsupported_country_region_territory")
+
+#: GROKBOT selector state.  A member is never a synthetic group or the safe
+#: cold-load default; only real provider nodes are eligible for a verified pin.
+_GROKBOT_NON_PROVIDER_MEMBERS = frozenset({
+    "AUTO-FOREIGN", "DIRECT", "REJECT", "COMPATIBLE", "PROXY", "GLOBAL",
+    *config.GROKBOT_WEB_GROUPS, *config.GROKBOT_PROBES,
+})
+#: Two consecutive live-endpoint requests must pass before a node is pinned.
+_GROKBOT_VERIFY_ROUNDS = 2
+_GROKBOT_VERIFY_GAP_S = 0.6
+#: A failed candidate is pushed behind healthy ones for this long.
+_GROKBOT_BAN_SECONDS = 1800
+_GROKBOT_BAN_FILE = "grokbot.bans.json"
+#: Bound the per-tick verification work; the pool is ranked by probe latency.
+#: The first few fastest members often fail the strict TLS probe (2026-12-08:
+#: four TW nodes answered the healthcheck but broke grok.com's handshake), so
+#: the fast lane is wide enough to reach a US/JP member that really works.
+_GROKBOT_MAX_CANDIDATES = 8
+#: The snapshot hook re-verifies at most this often while nothing passes: a
+#: failing pool costs a full candidate sweep, so do not retry it every minute.
+_GROKBOT_HEAL_FILE = "grokbot.heal"
+_GROKBOT_HEAL_COOLDOWN_S = 600
+_GPT_HEAL_FILE = "gpt.heal"
+_GPT_HEAL_COOLDOWN_S = 600
 
 
 def _gpt_http_body(port: int, url: str) -> bytes:
@@ -608,7 +637,7 @@ def switch_gpt(layout: Layout, *, say: Callable[[str], None] = print,
     names = sorted(
         (name for name, delay in delays.items()
          if name != current and _eligible(name)
-         and type(delay) is int and delay > 0),
+         and type(delay) is int and 0 < delay < _GPT_DELAY_LIMIT_MS),
         key=lambda name: (delays[name], name),
     )
     if not names:
@@ -671,6 +700,467 @@ def ensure_gpt_exit(
         return None
     (refresh or maybe_refresh_provider)(layout, say=say)
     return (switch or switch_gpt)(layout, say=say)
+
+
+def _status_allowed(code: int, spec: object) -> bool:
+    """Whether ``code`` falls inside a mihomo expected-status spec."""
+    if isinstance(spec, int):
+        return code == spec
+    for token in str(spec).split("/"):
+        token = token.strip()
+        if not token:
+            continue
+        low, separator, high = token.partition("-")
+        try:
+            if separator:
+                if int(low) <= code <= int(high):
+                    return True
+            elif int(token) == code:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _http_status_via_proxy(port: int, url: str) -> int:
+    """Final HTTP status of ``url`` through the isolated mixed port (0 = failed)."""
+    try:
+        result = subprocess.run(
+            ["/usr/bin/curl", "--disable", "--silent", "--noproxy", "",
+             "--proxy", f"http://127.0.0.1:{port}", "--user-agent", _GPT_BROWSER_UA,
+             "--max-time", "6", "--compressed",
+             "--output", "/dev/null", "--write-out", "%{http_code}", url],
+            capture_output=True,
+            timeout=8,
+        )
+    except subprocess.TimeoutExpired:
+        return 0
+    if result.returncode != 0:
+        return 0
+    try:
+        return int((result.stdout or b"").decode().strip() or "0")
+    except ValueError:
+        return 0
+
+
+@contextmanager
+def _grokbot_probe_session(layout: Layout, names: list[str]):
+    """Yield ``verify(name, url)`` backed by one isolated mihomo session.
+
+    The session loads only the candidate nodes and pins one at a time, so a
+    candidate is measured on the real network path instead of a local guess.
+    """
+    sys.path.insert(0, layout.scripts_dir)
+    try:
+        from node_ops.probe import IsolatedProber, select_and_verify
+    finally:
+        sys.path.pop(0)
+
+    with open(layout.valid_provider_file, encoding="utf-8") as handle:
+        provider = config._yaml().safe_load(handle)
+    candidates = set(names)
+    nodes = {
+        node["name"]: {**node, "skip-cert-verify": False}
+        for node in provider["proxies"]
+        if isinstance(node, dict) and node.get("name") in candidates
+    }
+    if not nodes:
+        yield lambda _name, _url: 0
+        return
+
+    core = context_mod.resolve_runtime_binary(layout)
+    if not core:
+        raise RuntimeError("installed mihomo binary missing")
+    with IsolatedProber(core).session(
+        list(nodes.values()), list(nodes), interface=_default_interface()
+    ) as (api, port):
+        def verify(name: str, url: str) -> int:
+            if name not in nodes or not select_and_verify(api, "TEST", name):
+                return 0
+            return _http_status_via_proxy(port, url)
+
+        yield verify
+
+
+def _grokbot_bans(layout: Layout) -> dict[str, float]:
+    """Un-expired candidate bans: node name -> expiry epoch."""
+    path = os.path.join(layout.node_state_dir, _GROKBOT_BAN_FILE)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    now = time.time()
+    bans: dict[str, float] = {}
+    for name, expiry in raw.items():
+        if isinstance(expiry, (int, float)) and float(expiry) > now:
+            bans[str(name)] = float(expiry)
+    return bans
+
+
+def _save_grokbot_bans(layout: Layout, bans: dict[str, float]) -> None:
+    path = os.path.join(layout.node_state_dir, _GROKBOT_BAN_FILE)
+    try:
+        os.makedirs(layout.node_state_dir, mode=0o700, exist_ok=True)
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(bans, handle, ensure_ascii=False, sort_keys=True)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except OSError:
+        pass
+
+
+def switch_grokbot(
+    layout: Layout,
+    *,
+    say: Callable[[str], None] = print,
+    api_json: Callable[..., dict] | None = None,
+    probe_session: Callable[..., object] | None = None,
+) -> dict[str, str | None]:
+    """Pin a verified exit for every GROKBOT traffic group.
+
+    Each candidate must pass the group's own live endpoint twice before the
+    group switches to it, so a node that answers one probe but cannot carry
+    real traffic is never preferred.  A failed candidate is deprioritised for
+    :data:`_GROKBOT_BAN_SECONDS`; it is re-verified when the healthy pool runs
+    dry and comes back the moment it passes again.
+    """
+    import urllib.parse
+
+    _api, secret = _controller_api(layout)
+    call = api_json or (
+        lambda path, method="GET", body=None: _api_json(path, secret, method, body)
+    )
+    provider_hash = _provider_hash(layout)
+    if provider_hash != _loaded_provider_hash(layout):
+        say("node-pipeline: node-valid reload pending; GROKBOT switch deferred")
+        return {}
+
+    bans = _grokbot_bans(layout)
+    plan: list[dict] = []
+    for group_name, (url, expected) in config.GROKBOT_PROBES.items():
+        try:
+            group = call(f"/proxies/{urllib.parse.quote(group_name)}")
+        except Exception as exc:  # noqa: BLE001 - leave the current member
+            say(f"node-pipeline: {group_name} unreadable; switch skipped: "
+                + type(exc).__name__)
+            continue
+        if (group.get("type") or "").lower() != "selector":
+            say(f"node-pipeline: {group_name} is not a selector (engine="
+                + str(group.get("type")) + "); switch skipped")
+            continue
+        current = group.get("now")
+        members = set(group.get("all") or ())
+
+        def eligible(name: object, members=members) -> bool:
+            return (
+                isinstance(name, str)
+                and name in members
+                and name not in _GROKBOT_NON_PROVIDER_MEMBERS
+                and not _AD_NODE_NAME.search(name)
+            )
+
+        query = urllib.parse.urlencode(
+            {"url": url, "expected": str(expected), "timeout": 3000}
+        )
+        try:
+            delays = call(f"/group/{urllib.parse.quote(group_name)}/delay?{query}")
+        except Exception as exc:  # noqa: BLE001 - keep the current member
+            say(f"node-pipeline: {group_name} pool delay unavailable; keeping "
+                + _anon(current) + ": " + type(exc).__name__)
+            continue
+        if not isinstance(delays, dict):
+            say(f"node-pipeline: {group_name} pool delay returned no map; keeping "
+                + _anon(current))
+            continue
+        ranked = sorted(
+            (
+                name
+                for name, delay in delays.items()
+                if name != current
+                and eligible(name)
+                and type(delay) is int
+                and delay > 0
+            ),
+            key=lambda name: (1 if name in bans else 0, delays[name], name),
+        )[:_GROKBOT_MAX_CANDIDATES]
+        plan.append({"group": group_name, "url": url, "expected": expected,
+                     "current": current, "eligible": eligible,
+                     "candidates": ranked})
+
+    if not plan:
+        return {}
+
+    wanted = set()
+    for item in plan:
+        if item["eligible"](item["current"]):
+            wanted.add(item["current"])
+        wanted.update(item["candidates"])
+    if not wanted:
+        return {}
+
+    selected: dict[str, str | None] = {}
+    try:
+        with (probe_session or _grokbot_probe_session)(
+            layout, sorted(wanted)
+        ) as verify:
+            for item in plan:
+                group_name = item["group"]
+                url, expected = item["url"], item["expected"]
+                current = item["current"]
+                current_eligible = item["eligible"](current)
+
+                def passed(name: str) -> bool:
+                    for index in range(_GROKBOT_VERIFY_ROUNDS):
+                        if index:
+                            time.sleep(_GROKBOT_VERIFY_GAP_S)
+                        try:
+                            code = verify(name, url)
+                        except Exception:  # noqa: BLE001 - a miss is a failure
+                            return False
+                        if not _status_allowed(code, expected):
+                            return False
+                    return True
+
+                if current_eligible and passed(current):
+                    selected[group_name] = current
+                    bans.pop(current, None)
+                    say(f"node-pipeline: {group_name} keeping {_anon(current)}")
+                    continue
+                if current_eligible:
+                    bans[current] = time.time() + _GROKBOT_BAN_SECONDS
+
+                chosen = None
+                for name in item["candidates"]:
+                    if passed(name):
+                        chosen = name
+                        break
+                    bans[name] = time.time() + _GROKBOT_BAN_SECONDS
+                if chosen is None:
+                    selected[group_name] = None
+                    say(f"node-pipeline: no verified {group_name} exit; keeping "
+                        + _anon(current))
+                    _save_grokbot_bans(layout, bans)
+                    continue
+                call(f"/proxies/{urllib.parse.quote(group_name)}", method="PUT",
+                     body={"name": chosen})
+                if call(f"/proxies/{urllib.parse.quote(group_name)}").get("now") != chosen:
+                    raise RuntimeError(f"{group_name} selection could not be verified")
+                bans.pop(chosen, None)
+                _save_grokbot_bans(layout, bans)
+                selected[group_name] = chosen
+                say(f"node-pipeline: {group_name} -> {_anon(chosen)} (was "
+                    + _anon(current) + ")")
+    except Exception as exc:  # noqa: BLE001 - unverifiable pool: keep current
+        say("node-pipeline: GROKBOT probe unavailable, keeping current: "
+            + type(exc).__name__)
+        return selected
+
+    _save_grokbot_bans(layout, bans)
+    return selected
+
+
+def ensure_grokbot_exit(
+    layout: Layout,
+    *,
+    say: Callable[[str], None] = print,
+    refresh: Callable[..., bool] | None = None,
+    switch: Callable[..., dict] | None = None,
+) -> dict[str, str | None]:
+    """Refresh the valid provider and pin verified GROKBOT exits."""
+    if not os.path.isfile(layout.valid_provider_file):
+        say("node-pipeline: no node-valid provider; GROKBOT uses its fallback")
+        return {}
+    (refresh or maybe_refresh_provider)(layout, say=say)
+    return (switch or switch_grokbot)(layout, say=say)
+
+
+def _heal_ready(layout: Layout, filename: str, timeout: float,
+                clock: float) -> bool:
+    path = os.path.join(layout.node_state_dir, filename)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            stamp = float(handle.read().strip() or "0")
+    except (OSError, ValueError):
+        return True
+    return clock - stamp >= timeout
+
+
+def _set_heal(layout: Layout, filename: str, clock: float) -> None:
+    path = os.path.join(layout.node_state_dir, filename)
+    try:
+        os.makedirs(layout.node_state_dir, mode=0o700, exist_ok=True)
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(str(clock))
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except OSError:
+        pass
+
+
+def _clear_heal(layout: Layout, filename: str) -> None:
+    try:
+        os.remove(os.path.join(layout.node_state_dir, filename))
+    except OSError:
+        pass
+
+
+def _probe_current_delay(call: Callable[..., dict], quoted: str, url: str,
+                         expected: object, attempts: int = 2) -> int | None:
+    """Controller delay of a group's current member (``None`` = no answer)."""
+    import urllib.parse
+
+    query = urllib.parse.urlencode(
+        {"url": url, "expected": str(expected), "timeout": 4000}
+    )
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(0.5)
+        try:
+            result = call(f"/proxies/{quoted}/delay?{query}")
+        except Exception:  # noqa: BLE001 - a second miss is the trigger
+            result = None
+        delay = result.get("delay") if isinstance(result, dict) else None
+        if isinstance(delay, int) and delay > 0:
+            return delay
+    return None
+
+
+def heal_grokbot(
+    layout: Layout,
+    *,
+    say: Callable[[str], None] = print,
+    api_json: Callable[..., dict] | None = None,
+    probe_session: Callable[..., object] | None = None,
+    switch: Callable[..., dict] | None = None,
+    now: float | None = None,
+) -> dict[str, str | None]:
+    """Re-verify GROKBOT when the pinned exit stops answering.
+
+    The snapshot job calls this every minute: a cheap controller delay on each
+    group's current member decides whether the expensive verified switch runs.
+    While no candidate verifies, retries back off for
+    :data:`_GROKBOT_HEAL_COOLDOWN_S` instead of sweeping the pool every tick.
+    Never raises for an unreachable controller or a non-selector group.
+    """
+    import urllib.parse
+
+    if not os.path.isfile(layout.valid_provider_file):
+        return {}
+    clock = time.time() if now is None else now
+    _api, secret = _controller_api(layout)
+    call = api_json or (
+        lambda path, method="GET", body=None: _api_json(path, secret, method, body)
+    )
+
+    failing: list[str] = []
+    for group_name, (url, expected) in config.GROKBOT_PROBES.items():
+        quoted = urllib.parse.quote(group_name)
+        try:
+            group = call(f"/proxies/{quoted}")
+        except Exception:  # noqa: BLE001 - controller down/changed: nothing to heal
+            continue
+        if not isinstance(group, dict):
+            continue
+        if (group.get("type") or "").lower() != "selector":
+            continue
+        current = group.get("now")
+        members = set(group.get("all") or ())
+        if (
+            not isinstance(current, str)
+            or current not in members
+            or current in _GROKBOT_NON_PROVIDER_MEMBERS
+            or _AD_NODE_NAME.search(current)
+        ):
+            failing.append(group_name)
+            continue
+        if _probe_current_delay(call, quoted, url, expected) is None:
+            failing.append(group_name)
+
+    if not failing:
+        return {}
+    if not _heal_ready(layout, _GROKBOT_HEAL_FILE, _GROKBOT_HEAL_COOLDOWN_S,
+                       clock):
+        say("node-pipeline: GROKBOT heal cooling down")
+        return {}
+
+    try:
+        selected = (switch or switch_grokbot)(
+            layout, say=say, api_json=api_json, probe_session=probe_session
+        )
+    except Exception:  # noqa: BLE001 - retry after the cooldown
+        _set_heal(layout, _GROKBOT_HEAL_FILE, clock)
+        raise
+    if selected and all(node for node in selected.values()):
+        _clear_heal(layout, _GROKBOT_HEAL_FILE)
+    elif selected:
+        _set_heal(layout, _GROKBOT_HEAL_FILE, clock)
+    return selected
+
+
+def heal_gpt(
+    layout: Layout,
+    *,
+    say: Callable[[str], None] = print,
+    api_json: Callable[..., dict] | None = None,
+    switch: Callable[..., str | None] | None = None,
+    now: float | None = None,
+) -> str | None:
+    """Re-verify GPT when the snapshot finds the pinned exit dead.
+
+    Mirrors :func:`heal_grokbot`: one cheap controller delay decides whether
+    the strict :func:`switch_gpt` verification runs.  While no candidate
+    verifies, retries back off for :data:`_GPT_HEAL_COOLDOWN_S`.
+    """
+    import urllib.parse
+
+    if not os.path.isfile(layout.valid_provider_file):
+        return None
+    clock = time.time() if now is None else now
+    _api, secret = _controller_api(layout)
+    call = api_json or (
+        lambda path, method="GET", body=None: _api_json(path, secret, method, body)
+    )
+
+    quoted = urllib.parse.quote("GPT")
+    try:
+        group = call(f"/proxies/{quoted}")
+    except Exception:  # noqa: BLE001 - controller down: nothing to heal
+        return None
+    if not isinstance(group, dict) or (group.get("type") or "").lower() != "selector":
+        return None
+    current = group.get("now")
+    members = set(group.get("all") or ())
+    if (
+        not isinstance(current, str)
+        or current not in members
+        or current in _GPT_NON_PROVIDER_MEMBERS
+        or _AD_NODE_NAME.search(current)
+    ):
+        failing = True
+    else:
+        failing = _probe_current_delay(call, quoted, config.GPT_URL, 200) is None
+
+    if not failing:
+        return None
+    if not _heal_ready(layout, _GPT_HEAL_FILE, _GPT_HEAL_COOLDOWN_S, clock):
+        say("node-pipeline: GPT heal cooling down")
+        return None
+
+    try:
+        chosen = (switch or switch_gpt)(layout, say=say, api_json=api_json)
+    except Exception:  # noqa: BLE001 - retry after the cooldown
+        _set_heal(layout, _GPT_HEAL_FILE, clock)
+        raise
+    if chosen:
+        _clear_heal(layout, _GPT_HEAL_FILE)
+    else:
+        _set_heal(layout, _GPT_HEAL_FILE, clock)
+    return chosen
 
 
 def apply_presence(
@@ -794,6 +1284,11 @@ def main(
         switch_gpt(layout)
     except Exception:  # noqa: BLE001 - report switch failure without rolling back the provider
         print("node-pipeline: GPT switch failed")
+        return EXIT_STEP_FAILED
+    try:
+        switch_grokbot(layout)
+    except Exception:  # noqa: BLE001 - report switch failure without rolling back the provider
+        print("node-pipeline: GROKBOT switch failed")
         return EXIT_STEP_FAILED
     return steps_code
 

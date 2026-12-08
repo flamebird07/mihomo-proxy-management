@@ -6,8 +6,10 @@ re-render is monkeypatched at the :mod:`mpm_macos.lifecycle` boundary.
 
 from __future__ import annotations
 
+import json
 import os
 import plistlib
+import urllib.parse
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -600,6 +602,15 @@ def test_switch_gpt_prefers_verified_egress_over_latency_and_name(
     assert fake.puts == [expected]
 
 
+def test_switch_gpt_ignores_a_candidate_that_timed_out(tmp_path, gpt_exits):
+    layout = _ready(tmp_path)
+    delays = {"US slow": node_pipeline._GPT_DELAY_LIMIT_MS, "SG Nitro": 380}
+    fake = _FakeAPI(list(delays), delays, now="REJECT")
+    gpt_exits.update({"US slow": "US", "SG Nitro": "SG"})
+    assert node_pipeline.switch_gpt(layout, api_json=fake.json) == "SG Nitro"
+    assert fake.puts == ["SG Nitro"]
+
+
 def test_switch_gpt_keeps_a_healthy_slower_current_without_group_delay_or_put(
     tmp_path, gpt_exits,
 ):
@@ -956,3 +967,247 @@ def test_uninstall_removes_the_node_pipeline_job(tmp_path):
     assert not os.path.isfile(ctx.layout.node_pipeline_plist)
     assert harness.node_loaded is False
     assert harness.node_disabled is True
+
+
+# ---- GROKBOT verified switch ------------------------------------------------
+
+
+class _GrokAPI:
+    def __init__(self, now, members, delays, gtype="Selector"):
+        self.now = now
+        self.members = list(members)
+        self.delays = dict(delays)
+        self.gtype = gtype
+        self.puts = []
+
+    def json(self, path, method="GET", body=None):
+        if method == "PUT":
+            self.puts.append((path, body["name"]))
+            self.now = body["name"]
+            return {}
+        if path.startswith("/group/"):
+            return dict(self.delays)
+        if path.startswith("/proxies/"):
+            return {"type": self.gtype, "now": self.now,
+                    "all": ["REJECT", *self.members]}
+        raise AssertionError(path)
+
+
+def _verify(monkeypatch, answers):
+    @contextmanager
+    def session(_layout, names):
+        yield lambda name, _url: answers.get(name, 0)
+
+    monkeypatch.setattr(node_pipeline, "_grokbot_probe_session", session)
+
+
+def test_switch_grokbot_keeps_a_verified_current_member(tmp_path, monkeypatch):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    fake = _GrokAPI("steady", ["steady", "flapping"],
+                    {"steady": 150, "flapping": 90})
+    _verify(monkeypatch, {"steady": 200, "flapping": 200})
+    selected = node_pipeline.switch_grokbot(layout, say=lambda _m: None,
+                                            api_json=fake.json)
+    assert fake.puts == [], "a verified current member must not be switched away"
+    assert set(selected) == set(node_pipeline.config.GROKBOT_PROBES)
+    assert set(selected.values()) == {"steady"}
+
+
+def test_switch_grokbot_verifies_candidates_before_pinning_and_bans_failures(
+    tmp_path, monkeypatch,
+):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    fake = _GrokAPI("REJECT", ["flapping", "steady"],
+                    {"flapping": 80, "steady": 200})
+    _verify(monkeypatch, {"flapping": 0, "steady": 200})
+    lines: list[str] = []
+    selected = node_pipeline.switch_grokbot(layout, say=lines.append,
+                                            api_json=fake.json)
+    assert selected
+    assert set(selected.values()) == {"steady"}
+    for path, name in fake.puts:
+        assert path.startswith("/proxies/GROKBOT")
+        assert name == "steady"
+    bans = json.loads(Path(
+        os.path.join(layout.node_state_dir, node_pipeline._GROKBOT_BAN_FILE)
+    ).read_text(encoding="utf-8"))
+    assert "flapping" in bans, "a node that failed the live probe is deprioritised"
+    assert any("-> " in line for line in lines)
+
+
+def test_switch_grokbot_skips_non_selector_groups(tmp_path):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    fake = _GrokAPI("REJECT", ["steady"], {"steady": 100}, gtype="Fallback")
+    lines: list[str] = []
+    assert node_pipeline.switch_grokbot(layout, say=lines.append,
+                                        api_json=fake.json) == {}
+    assert fake.puts == []
+    assert any("not a selector" in line for line in lines)
+
+
+class _HealAPI:
+    def __init__(self, now_by_group, delays=None, gtype="Selector"):
+        self.now = dict(now_by_group)
+        self.delays = dict(delays or {})
+        self.gtype = gtype
+        self.calls = []
+
+    def json(self, path, method="GET", body=None):
+        self.calls.append(path)
+        if not path.startswith("/proxies/"):
+            raise AssertionError(path)
+        rest = path[len("/proxies/"):]
+        if "/delay" in rest:
+            group = urllib.parse.unquote(rest.split("/delay")[0])
+            return {"delay": self.delays.get(group, 0)}
+        group = urllib.parse.unquote(rest)
+        return {"type": self.gtype, "now": self.now.get(group, "REJECT"),
+                "all": ["REJECT", "steady"]}
+
+
+def _heal_switch(calls, result):
+    def switch(layout, *, say, api_json=None, probe_session=None):
+        calls.append("switch")
+        return result
+    return switch
+
+
+def test_heal_grokbot_does_nothing_when_every_pin_answers(tmp_path):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    groups = list(node_pipeline.config.GROKBOT_PROBES)
+    fake = _HealAPI({name: "steady" for name in groups},
+                    {name: 120 for name in groups})
+    calls: list[str] = []
+    healed = node_pipeline.heal_grokbot(
+        layout, say=lambda _m: None, api_json=fake.json,
+        switch=_heal_switch(calls, {}))
+    assert healed == {}
+    assert calls == []
+
+
+def test_heal_grokbot_reverifies_when_a_pin_is_reject(tmp_path):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    groups = list(node_pipeline.config.GROKBOT_PROBES)
+    fake = _HealAPI({name: "steady" for name in groups} | {"GROKBOT": "REJECT"},
+                    {name: 120 for name in groups})
+    calls: list[str] = []
+    expected = {name: "steady" for name in groups}
+    healed = node_pipeline.heal_grokbot(
+        layout, say=lambda _m: None, api_json=fake.json,
+        switch=_heal_switch(calls, expected))
+    assert healed == expected
+    assert calls == ["switch"]
+    assert not os.path.exists(os.path.join(layout.node_state_dir,
+                                           node_pipeline._GROKBOT_HEAL_FILE))
+
+
+def test_heal_grokbot_honours_the_cooldown_after_a_failed_sweep(tmp_path):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    groups = list(node_pipeline.config.GROKBOT_PROBES)
+    stamp = os.path.join(layout.node_state_dir, node_pipeline._GROKBOT_HEAL_FILE)
+    Path(stamp).write_text(str(1_000), encoding="utf-8")
+    fake = _HealAPI({name: "steady" for name in groups} | {"GROKBOT": "REJECT"},
+                    {name: 120 for name in groups})
+    calls: list[str] = []
+    lines: list[str] = []
+    healed = node_pipeline.heal_grokbot(
+        layout, say=lines.append, api_json=fake.json,
+        switch=_heal_switch(calls, {}), now=1_000 + 60)
+    assert healed == {}
+    assert calls == []
+    assert any("cooling down" in line for line in lines)
+
+
+def test_heal_grokbot_sets_the_cooldown_when_nothing_verifies(tmp_path):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    groups = list(node_pipeline.config.GROKBOT_PROBES)
+    fake = _HealAPI({name: "steady" for name in groups} | {"GROKBOT": "REJECT"},
+                    {name: 120 for name in groups})
+    calls: list[str] = []
+    healed = node_pipeline.heal_grokbot(
+        layout, say=lambda _m: None, api_json=fake.json,
+        switch=_heal_switch(calls, {name: None for name in groups}), now=5_000)
+    assert set(healed.values()) == {None}
+    assert calls == ["switch"]
+    stamp = os.path.join(layout.node_state_dir, node_pipeline._GROKBOT_HEAL_FILE)
+    assert Path(stamp).read_text(encoding="utf-8") == "5000"
+
+
+def test_heal_grokbot_ignores_a_dead_controller(tmp_path):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+
+    def boom(_path, method="GET", body=None):
+        raise RuntimeError("controller down")
+
+    calls: list[str] = []
+    assert node_pipeline.heal_grokbot(
+        layout, say=lambda _m: None, api_json=boom,
+        switch=_heal_switch(calls, {})) == {}
+    assert calls == []
+
+
+def _gpt_switch(calls, result):
+    def switch(layout, *, say, api_json=None):
+        calls.append("switch")
+        return result
+    return switch
+
+
+def test_heal_gpt_does_nothing_when_the_pin_answers(tmp_path):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    fake = _HealAPI({"GPT": "steady"}, {"GPT": 140})
+    calls: list[str] = []
+    assert node_pipeline.heal_gpt(
+        layout, say=lambda _m: None, api_json=fake.json,
+        switch=_gpt_switch(calls, "SG Nitro")) is None
+    assert calls == []
+
+
+def test_heal_gpt_reverifies_a_reject_pin(tmp_path):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    fake = _HealAPI({"GPT": "REJECT"}, {})
+    calls: list[str] = []
+    assert node_pipeline.heal_gpt(
+        layout, say=lambda _m: None, api_json=fake.json,
+        switch=_gpt_switch(calls, "SG Nitro")) == "SG Nitro"
+    assert calls == ["switch"]
+    assert not os.path.exists(
+        os.path.join(layout.node_state_dir, node_pipeline._GPT_HEAL_FILE))
+
+
+def test_heal_gpt_honours_the_cooldown(tmp_path):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    stamp = os.path.join(layout.node_state_dir, node_pipeline._GPT_HEAL_FILE)
+    Path(stamp).write_text("1000", encoding="utf-8")
+    fake = _HealAPI({"GPT": "REJECT"}, {})
+    calls: list[str] = []
+    lines: list[str] = []
+    assert node_pipeline.heal_gpt(
+        layout, say=lines.append, api_json=fake.json,
+        switch=_gpt_switch(calls, "SG Nitro"), now=1060) is None
+    assert calls == []
+    assert any("cooling down" in line for line in lines)
+
+
+def test_heal_gpt_sets_the_cooldown_when_nothing_verifies(tmp_path):
+    layout = _ready(tmp_path)
+    _match_provider_generation(layout)
+    fake = _HealAPI({"GPT": "REJECT"}, {})
+    calls: list[str] = []
+    assert node_pipeline.heal_gpt(
+        layout, say=lambda _m: None, api_json=fake.json,
+        switch=_gpt_switch(calls, None), now=7000) is None
+    assert calls == ["switch"]
+    stamp = os.path.join(layout.node_state_dir, node_pipeline._GPT_HEAL_FILE)
+    assert Path(stamp).read_text(encoding="utf-8") == "7000"

@@ -71,6 +71,7 @@ SNAPSHOT_GROUPS: tuple[str, ...] = (
     "CURSOR",
     "CURSOR-AGENTN",
     "CURSOR-API5",
+    config_mod.CURSOR_AUTH_GROUP,
     "CURSOR-WEB",
     "CURSOR-WEB-US",
     "CURSOR-WEB-JP",
