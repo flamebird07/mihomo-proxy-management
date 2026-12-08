@@ -18,7 +18,7 @@ from node_provider.runner import DEFAULT_APP_TOKEN as DEFAULT_SHARED_APP_TOKEN
 from source3_compatible import eligible_candidates
 
 LABEL = '源1独立Mihomo'
-APP_EXE = EXPECTED_EXE.with_name('wmsxwd.exe')
+APP_EXE = Path(EXPECTED_EXE).with_name('wmsxwd.exe')
 APP_START_TIMEOUT = 75
 TARGETS = {'grok': 'https://grok.com/', 'chatgpt': 'https://chatgpt.com/robots.txt',
            'openai': 'https://api.openai.com'}

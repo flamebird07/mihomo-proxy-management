@@ -531,7 +531,7 @@ class Source1EntrypointTests(unittest.TestCase):
                 "sys.argv.extend(['--pid', '1'])\n"
                 "extractor = types.ModuleType('extract_source1_readonly')\n"
                 "extractor.EXPECTED_EXE = 'synthetic'\n"
-                "extractor.collect_all_nodes = lambda pid: {'nodes': []}\n"
+                "extractor.collect_all_nodes = lambda pid, **kwargs: {'nodes': []}\n"
                 "sys.modules['extract_source1_readonly'] = extractor\n"
                 "stub = types.ModuleType('source3_compatible')\n"
                 "stub.eligible_candidates = lambda *a, **k: []\n"
