@@ -46,6 +46,11 @@ DEFAULT_ENV_FILE = (r"C:\Users\Administrator\.hermes\.env"
 #: delete the pipeline ever performs.  ``FEISHU_STALE_NODE_MINUTES`` overrides.
 DEFAULT_STALE_NODE_MINUTES = 7 * 24 * 60
 
+#: Provider ordering.  Nodes from the first source are written first, so a
+#: fallback group prefers the primary source and only reaches backups when the
+#: primary has no healthy node.  Order also decides semantic duplicate keeper.
+DEFAULT_SOURCE_ORDER = ("西瓜加速", "飞兔", "CoffeeCloud")
+
 
 def stale_node_window_minutes() -> int:
     raw = os.environ.get("FEISHU_STALE_NODE_MINUTES", "").strip()
@@ -65,6 +70,7 @@ class Settings:
     table_name: str = schema.VALID_TABLE_NAME
     all_valid: bool = False
     regions: List[str] = field(default_factory=list)
+    source_order: List[str] = field(default_factory=lambda: list(DEFAULT_SOURCE_ORDER))
     min_nodes: int = 1
     max_age_minutes: int = builder.DEFAULT_MAX_AGE_MINUTES
     allow_stale: bool = False
@@ -109,6 +115,7 @@ def run(settings: Settings, client, logger: Logger, now_ms: Optional[int] = None
         rows,
         all_valid=settings.all_valid,
         regions=settings.regions,
+        source_order=settings.source_order,
         max_age_minutes=settings.max_age_minutes,
         allow_stale=settings.allow_stale,
         now_ms=now_ms,

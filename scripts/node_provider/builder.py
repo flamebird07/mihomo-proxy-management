@@ -158,6 +158,7 @@ class BuildResult:
 
 def build_proxies(rows: Iterable[Any], *, all_valid: bool = False,
                   regions: Optional[Sequence[str]] = None,
+                  source_order: Optional[Sequence[str]] = None,
                   max_age_minutes: int = DEFAULT_MAX_AGE_MINUTES,
                   allow_stale: bool = False,
                   now_ms: Optional[int] = None) -> BuildResult:
@@ -165,8 +166,12 @@ def build_proxies(rows: Iterable[Any], *, all_valid: bool = False,
     wanted_regions = set(regions or ())
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     max_age_ms = int(max_age_minutes) * 60_000
+    # Sources listed first win both ordering and semantic de-duplication, so a
+    # primary source is never shadowed by an identical node from a backup.
+    rank_by_source = {name: index for index, name in enumerate(source_order or ())}
+    default_rank = len(rank_by_source)
 
-    candidates: List[Dict[str, Any]] = []
+    candidates: List[tuple[int, int, Dict[str, Any]]] = []
     for row in rows:
         result.total += 1
         fields = _fields(row)
@@ -198,12 +203,14 @@ def build_proxies(rows: Iterable[Any], *, all_valid: bool = False,
         if not _valid_proxy(config):
             result.invalid += 1
             continue
-        candidates.append(config)
+        source = field_text(fields.get("来源")).strip()
+        candidates.append((rank_by_source.get(source, default_rank), len(candidates), config))
 
-    reserved = {cfg["name"] for cfg in candidates}
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    reserved = {cfg["name"] for _, _, cfg in candidates}
     seen: set[str] = set()
     used_names: set[str] = set()
-    for index, config in enumerate(candidates):
+    for _, _, config in candidates:
         try:
             key = semantic_key(config)
         except (ValueError, TypeError, RecursionError):

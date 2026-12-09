@@ -42,6 +42,17 @@ def row(config=None, *, gpt=True, region="美国", sync_ms=NOW_MS,
     }}
 
 
+def row_source(config, source, *, region="美国", gpt=True, sync_ms=NOW_MS):
+    return {"fields": {
+        "节点名": config.get("name", ""),
+        "来源": source,
+        "节点配置JSON": json.dumps(config, ensure_ascii=False),
+        "地区组": region,
+        "GPT可用": gpt,
+        "同步时间": sync_ms,
+    }}
+
+
 class RebuildTests(unittest.TestCase):
     def test_advertisement_rows_are_not_valid_nodes(self):
         ad = cfg(name="★!!!网不通重新更新订阅")
@@ -102,6 +113,22 @@ class RebuildTests(unittest.TestCase):
         result = builder.build_proxies(rows, now_ms=NOW_MS)
         self.assertEqual(len(result.proxies), 1)
         self.assertEqual(result.proxies[0]["name"], "one")
+        self.assertEqual(result.duplicates, 1)
+
+    def test_source_order_primary_first_and_dedupe_keeper(self):
+        backup = cfg(name="backup-a", server="2.2.2.2")
+        primary = cfg(name="primary-a", server="1.1.1.1")
+        rows = [row_source(backup, "飞兔"), row_source(primary, "西瓜加速")]
+        result = builder.build_proxies(rows, source_order=["西瓜加速"], now_ms=NOW_MS)
+        self.assertEqual([p["name"] for p in result.proxies],
+                         ["primary-a", "backup-a"])
+
+        shared_primary = cfg(name="xigua-name", server="3.3.3.3")
+        shared_backup = cfg(name="feitu-name", server="3.3.3.3")
+        rows = [row_source(shared_backup, "飞兔"),
+                row_source(shared_primary, "西瓜加速")]
+        result = builder.build_proxies(rows, source_order=["西瓜加速"], now_ms=NOW_MS)
+        self.assertEqual([p["name"] for p in result.proxies], ["xigua-name"])
         self.assertEqual(result.duplicates, 1)
 
     def test_same_name_suffix_and_reserved_names(self):

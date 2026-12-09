@@ -40,8 +40,8 @@ from .envfile import EnvFileError, read_env_file
 from .feishu import FeishuClient
 from .lock import FileLock, LockBusy
 from .logutil import stderr_logger
-from .runner import (DEFAULT_APP_TOKEN, DEFAULT_ENV_FILE, EXIT_USAGE,
-                     Settings, run, run_collect)
+from .runner import (DEFAULT_APP_TOKEN, DEFAULT_ENV_FILE, DEFAULT_SOURCE_ORDER,
+                     EXIT_USAGE, Settings, run, run_collect)
 from .subscription import DEFAULT_FETCH_PROXY
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -90,6 +90,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--region", action="append",
                         choices=list(schema.REGION_FILTER_CHOICES),
                         help="only keep this 地区组 (repeatable)")
+    parser.add_argument("--source-order", default=None,
+                        help="comma separated source names, first = highest "
+                             "priority in the provider (default: 西瓜加速,飞兔,CoffeeCloud)")
     parser.add_argument("--min-nodes", type=int, default=1,
                         help="minimum proxies required to publish (default: 1)")
     parser.add_argument("--max-age-minutes", type=int, default=1440,
@@ -161,6 +164,8 @@ def main(argv: Optional[List[str]] = None, client_factory=FeishuClient,
         table_name=args.table_name,
         all_valid=args.all_valid,
         regions=list(args.region or ()),
+        source_order=([item.strip() for item in args.source_order.split(",") if item.strip()]
+                      if args.source_order else list(DEFAULT_SOURCE_ORDER)),
         min_nodes=args.min_nodes,
         max_age_minutes=args.max_age_minutes,
         allow_stale=args.allow_stale,
