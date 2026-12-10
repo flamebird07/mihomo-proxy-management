@@ -133,7 +133,7 @@ PAGE_PROBE_UA = (
 PLACEHOLDER_TABLE_ID = "tbldzw2ismrKCEAC"
 PLACEHOLDER_TABLE_NAME = "数据表"
 
-SOURCE_NAMES = {1: "飞兔", 2: "星辰", 3: "CoffeeCloud", 4: "西瓜加速"}
+SOURCE_NAMES = {1: "飞兔", 2: "西瓜2", 3: "CoffeeCloud", 4: "西瓜加速"}
 
 # Feishu Bitable field types
 FT_TEXT = 1
@@ -171,7 +171,7 @@ TABLE_SPECS: list[dict[str, Any]] = [
         "name": "可测速节点",
         "fields": [
             ("节点名", FT_TEXT, None),
-            ("来源", FT_SINGLE_SELECT, {"options": [{"name": n} for n in ("飞兔", "星辰", "CoffeeCloud", "西瓜加速", "未知")]}),
+            ("来源", FT_SINGLE_SELECT, {"options": [{"name": n} for n in ("飞兔", "星辰", "CoffeeCloud", "西瓜加速", "西瓜2", "未知")]}),
             ("协议", FT_TEXT, None),
             # Free-form from ipinfo.io/json via that node: 中文 国家/地区/城市 or "未知".
             ("实际地区", FT_TEXT, None),
@@ -193,7 +193,7 @@ TABLE_SPECS: list[dict[str, Any]] = [
             ("地区组", FT_SINGLE_SELECT, {"options": [{"name": "新加坡"}, {"name": "美国"}]}),
             # Full 中文 egress path (国家/地区/城市) from ipinfo; 地区组 stays coarse.
             ("实际地区", FT_TEXT, None),
-            ("来源", FT_SINGLE_SELECT, {"options": [{"name": n} for n in ("飞兔", "星辰", "CoffeeCloud", "西瓜加速", "未知")]}),
+            ("来源", FT_SINGLE_SELECT, {"options": [{"name": n} for n in ("飞兔", "星辰", "CoffeeCloud", "西瓜加速", "西瓜2", "未知")]}),
             ("延迟ms", FT_NUMBER, NUMBER_PROPERTY),
             ("GPT可用", FT_CHECKBOX, None),
             ("连续通过轮数", FT_NUMBER, NUMBER_PROPERTY),

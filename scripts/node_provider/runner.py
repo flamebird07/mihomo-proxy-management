@@ -49,7 +49,7 @@ DEFAULT_STALE_NODE_MINUTES = 7 * 24 * 60
 #: Provider ordering.  Nodes from the first source are written first, so a
 #: fallback group prefers the primary source and only reaches backups when the
 #: primary has no healthy node.  Order also decides semantic duplicate keeper.
-DEFAULT_SOURCE_ORDER = ("西瓜加速", "飞兔", "CoffeeCloud")
+DEFAULT_SOURCE_ORDER = ("西瓜2", "西瓜加速", "飞兔", "CoffeeCloud")
 
 
 def stale_node_window_minutes() -> int:

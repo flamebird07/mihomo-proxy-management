@@ -67,7 +67,7 @@ class SourceFourRegistrationTests(unittest.TestCase):
             )
             names = [o["name"] for o in options]
             self.assertIn("西瓜加速", names, f"{key}.{field}")
-            for old in ("飞兔", "星辰", "CoffeeCloud"):
+            for old in ("飞兔", "CoffeeCloud", "西瓜2"):
                 self.assertIn(old, names, f"{key}.{field}")
 
     def test_main_loop_collects_four_sources(self):
@@ -91,7 +91,7 @@ class SourceFourRecordBuildingTests(unittest.TestCase):
         self.assertEqual(len(records), 4)
         self.assertEqual(
             [r["fields"]["源名称"] for r in records],
-            ["飞兔", "星辰", "CoffeeCloud", "西瓜加速"],
+            ["飞兔", "西瓜2", "CoffeeCloud", "西瓜加速"],
         )
         for index in (1, 2, 3):
             row = records[index - 1]["fields"]
@@ -114,7 +114,7 @@ class SourceFourRecordBuildingTests(unittest.TestCase):
         ]
         pool = sync.build_pool(results, log=RecordingLog())
         sources = {source for _node, source in pool}
-        self.assertEqual(sources, {"飞兔", "星辰", "CoffeeCloud", "西瓜加速"})
+        self.assertEqual(sources, {"飞兔", "西瓜2", "CoffeeCloud", "西瓜加速"})
         names = {node["name"] for node, _source in pool}
         self.assertTrue({"SG-1", "US-2", "JP-3", "HK-4"} <= names)
 

@@ -132,10 +132,10 @@ def settings(**kwargs):
 class SubscriptionChannelTests(unittest.TestCase):
     def test_renumbered_source_maps(self):
         self.assertEqual(schema.SOURCE_BY_INDEX,
-                         {1: "飞兔", 2: "CoffeeCloud", 3: "西瓜加速"})
+                         {1: "飞兔", 2: "CoffeeCloud", 3: "西瓜加速", 4: "西瓜2"})
         self.assertEqual(schema.SUBSCRIPTION_SOURCE_BY_ENV_SLOT, {1: 1, 3: 2})
         self.assertEqual(app_extract.APP_SOURCE_NUMBER,
-                         {"source1": 1, "source3": 2, "source4": 3})
+                         {"source1": 1, "source2": 4, "source3": 2, "source4": 3})
         self.assertNotIn(2, schema.SUBSCRIPTION_SOURCE_BY_ENV_SLOT)
 
     def test_subscription_records_have_source_number_and_defaults(self):

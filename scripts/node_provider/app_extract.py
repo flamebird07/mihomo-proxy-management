@@ -67,7 +67,7 @@ SHUTTLE_DPAPI_PREFIX = b"DPAPI"
 
 # app channel name -> numeric source id (renumbered 1飞兔/2CoffeeCloud/
 # 3西瓜加速; 星辰 removed per 2026-11-19 user decision)
-APP_SOURCE_NUMBER = {"source1": 1, "source3": 2, "source4": 3}
+APP_SOURCE_NUMBER = {"source1": 1, "source2": 4, "source3": 2, "source4": 3}
 APP_CHOICES = tuple(APP_SOURCE_NUMBER)
 
 _CREDENTIAL_KEYS = ("password", "uuid", "auth", "auth-str", "private-key")
@@ -663,7 +663,7 @@ def extract_app(source: str, *, pid: Optional[int] = None,
                                key=source1_key, magic=source1_magic)
     if source == "source3":
         return extract_source3(vault_dir, hostname=hostname)
-    if source == "source4":
+    if source in ("source2", "source4"):
         return extract_source4(profile_dir, profiles_root=profiles_root,
                                dpapi_unprotect=dpapi_unprotect)
     raise AppExtractError("unknown_app_source")
