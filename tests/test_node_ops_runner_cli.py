@@ -57,26 +57,37 @@ class FakeProber:
 
 
 class FakeClient:
-    def __init__(self, node_rows=None, valid_rows=None):
+    def __init__(self, node_rows=None, valid_rows=None, probe_rows=None):
         self.node_rows = list(node_rows or [])
         self.valid_rows = list(valid_rows or [])
+        self.probe_rows = list(probe_rows or [])
         self.calls = []
         self.tables = [
             {"name": schema.NODES_TABLE_NAME, "table_id": "tbl-n"},
             {"name": schema.VALID_TABLE_NAME, "table_id": "tbl-v"},
+            {"name": schema.PROBE_STATE_TABLE_NAME, "table_id": "tbl-p"},
         ]
 
     def list_tables(self):
         return list(self.tables)
 
     def list_fields(self, table_id):
-        spec = schema.NODES_TABLE if table_id == "tbl-n" else schema.VALID_TABLE
+        if table_id == "tbl-n":
+            spec = schema.NODES_TABLE
+        elif table_id == "tbl-v":
+            spec = schema.VALID_TABLE
+        else:
+            spec = schema.PROBE_STATE
         return [{"field_id": f"fld-{name}", "field_name": name, "type": ftype,
                  "property": prop} for name, ftype, prop in spec["fields"]]
 
     def list_records(self, table_id):
         self.calls.append(("list_records", table_id))
-        return self.node_rows if table_id == "tbl-n" else self.valid_rows
+        if table_id == "tbl-n":
+            return self.node_rows
+        if table_id == "tbl-v":
+            return self.valid_rows
+        return self.probe_rows
 
     def batch_create(self, table_id, records):
         self.calls.append(("batch_create", table_id, records))
@@ -186,6 +197,32 @@ class PipelineTests(unittest.TestCase):
                 prober=FakeProber())
         self.assertEqual(caught.exception.exit_code, 3)
 
+    def test_probe_skipped_when_another_host_probed_within_30_min(self):
+        """Probing is shared through Feishu: any host's round counts for all."""
+        now = 1_700_000_000.0
+        recent = int((now - 5 * 60) * 1000)  # 5 minutes ago
+        client = FakeClient(
+            node_rows=[node_row("us-01")],
+            probe_rows=[{"fields": {"通道": "probe", "读取机器": "other-mac",
+                                    "最近测速时间": recent, "节点数": 270}}])
+        summary = run(settings(dry_run=False), Logger(None), client=client,
+                      prober=FakeProber(), now=now)
+        self.assertEqual(summary.probed, 0)
+        self.assertEqual(summary.wrote_nodes, 0)
+        self.assertFalse(any(call[0] == "batch_create" for call in client.calls))
+
+    def test_probe_runs_when_last_round_is_stale(self):
+        now = 1_700_000_000.0
+        old = int((now - 45 * 60) * 1000)  # 45 minutes ago
+        client = FakeClient(
+            node_rows=[node_row("us-01")],
+            probe_rows=[{"fields": {"通道": "probe", "读取机器": "other-mac",
+                                    "最近测速时间": old, "节点数": 270}}])
+        summary = run(settings(dry_run=False), Logger(None), client=client,
+                      prober=FakeProber(), now=now)
+        self.assertEqual(summary.probed, 1)
+        self.assertTrue(any(call[0] == "batch_create" for call in client.calls))
+
     def test_write_mode_appends_valid_without_deleting_existing_rows(self):
         client = FakeClient(node_rows=[node_row("us-01")],
                             valid_rows=[{"fields": {"来源": "飞兔", "节点名": "us-01",
@@ -197,8 +234,13 @@ class PipelineTests(unittest.TestCase):
         # rows), while effective observations are appended.
         updates = [call for call in client.calls if call[0] == "update_record"]
         self.assertEqual(len(updates), summary.collected)
-        creates = [call for call in client.calls if call[0] == "batch_create"]
+        creates = [call for call in client.calls if call[0] == "batch_create"
+                   and call[1] != "tbl-p"]
         self.assertEqual({call[1] for call in creates}, {"tbl-v"})
+        # The cross-machine probe clock is claimed once per completed round.
+        probe_writes = [call for call in client.calls
+                        if call[0] == "batch_create" and call[1] == "tbl-p"]
+        self.assertEqual(len(probe_writes), 1)
         valid_rows = [call[2] for call in creates if call[1] == "tbl-v"][0]
         self.assertTrue(valid_rows)
         self.assertTrue(all("GPT可用" in row["fields"] for row in valid_rows))

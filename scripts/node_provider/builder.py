@@ -144,6 +144,10 @@ class BuildResult:
     invalid: int = 0
     duplicates: int = 0
     ad_skipped: int = 0
+    #: Selected proxies per 地区组.  The priority groups (US-FAST for GPT,
+    #: GROKBOT*) pick members from this pool by name/region filter, so the
+    #: publish guard reads this before overwriting a working pool.
+    regions: Dict[str, int] = field(default_factory=dict)
 
     @property
     def selected(self) -> int:
@@ -171,7 +175,7 @@ def build_proxies(rows: Iterable[Any], *, all_valid: bool = False,
     rank_by_source = {name: index for index, name in enumerate(source_order or ())}
     default_rank = len(rank_by_source)
 
-    candidates: List[tuple[int, int, Dict[str, Any]]] = []
+    candidates: List[tuple[int, int, Dict[str, Any], str]] = []
     for row in rows:
         result.total += 1
         fields = _fields(row)
@@ -181,8 +185,8 @@ def build_proxies(rows: Iterable[Any], *, all_valid: bool = False,
         if not all_valid and not field_bool(fields.get("GPT可用")):
             result.gpt_skipped += 1
             continue
+        group = field_text(fields.get("地区组")).strip()
         if wanted_regions:
-            group = field_text(fields.get("地区组")).strip()
             if group not in wanted_regions:
                 result.region_skipped += 1
                 continue
@@ -204,13 +208,14 @@ def build_proxies(rows: Iterable[Any], *, all_valid: bool = False,
             result.invalid += 1
             continue
         source = field_text(fields.get("来源")).strip()
-        candidates.append((rank_by_source.get(source, default_rank), len(candidates), config))
+        candidates.append(
+            (rank_by_source.get(source, default_rank), len(candidates), config, group))
 
     candidates.sort(key=lambda item: (item[0], item[1]))
-    reserved = {cfg["name"] for _, _, cfg in candidates}
+    reserved = {cfg["name"] for _, _, cfg, _group in candidates}
     seen: set[str] = set()
     used_names: set[str] = set()
-    for _, _, config in candidates:
+    for _, _, config, group in candidates:
         try:
             key = semantic_key(config)
         except (ValueError, TypeError, RecursionError):
@@ -227,6 +232,8 @@ def build_proxies(rows: Iterable[Any], *, all_valid: bool = False,
             suffix += 1
         used_names.add(candidate)
         result.proxies.append({**config, "name": candidate})
+        if group:
+            result.regions[group] = result.regions.get(group, 0) + 1
 
     return result
 

@@ -296,6 +296,28 @@ class ResilienceTests(unittest.TestCase):
         self.assertEqual(wrote, 1, "the healthy row still lands")
         self.assertTrue(any("failed=1" in line for line in lines))
 
+    def test_ops_matches_row_with_blank_source(self):
+        """Regression (2026-12-10/11): an external writer cleared the 来源
+        single-select on most rows, the exact (来源, 节点名, 配置) key stopped
+        matching, every round wrote 0 rows (updated=0 missing=131) and
+        有效节点 stopped growing. An empty 来源 must not block the update."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "node_ops"))
+        node_ops_feishu = importlib.import_module("node_ops.feishu")
+
+        class BlankSource(self._Flaky):
+            def list_records(self, _table_id):
+                return [{"record_id": "r1", "fields": {"来源": "", "节点名": "n1",
+                                                       "同步时间": 1,
+                                                       "节点配置JSON": {"server": "example.invalid"}}}]
+
+        client = BlankSource(fail_first=0)
+        wrote = node_ops_feishu.upsert_node_rows(
+            client, "tbl",
+            [{"fields": {"节点名": "n1", "存活": True, "延迟ms": 9,
+                         "节点配置JSON": {"server": "example.invalid"}}}],
+            now_ms=100, log=lambda _line: None)
+        self.assertEqual(wrote, 1, "name+config fallback keeps the write alive")
+
 
 
 class MasterClockTests(unittest.TestCase):

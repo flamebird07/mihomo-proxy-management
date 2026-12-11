@@ -48,6 +48,14 @@ NODES_TABLE_NAME = "节点测速总表"
 VALID_TABLE_KEY = "valid_nodes"
 VALID_TABLE_NAME = "有效节点"
 
+#: Cross-machine probe bookkeeping.  Probing is expensive and its result is
+#: machine-independent (the same Feishu tables are updated), so whichever host
+#: probed last wins: every host reads 最近测速时间 before running and skips the
+#: round inside the freshness window (30 minutes by default).
+PROBE_STATE_KEY = "probe_state"
+PROBE_STATE_TABLE_NAME = "测速状态"
+PROBE_STATE_CHANNEL = "probe"
+
 # Columns of 节点测速总表 owned by node_provider --collect.
 NODES_IDENTITY_FIELDS = (
     "节点名", "来源", "源编号", "协议", "节点配置JSON", "同步时间",
@@ -111,6 +119,20 @@ VALID_TABLE: dict[str, Any] = {
     ],
 }
 
+PROBE_STATE: dict[str, Any] = {
+    "key": PROBE_STATE_KEY,
+    "name": PROBE_STATE_TABLE_NAME,
+    "fields": [
+        ("通道", FT_TEXT, None),
+        ("读取机器", FT_TEXT, None),
+        ("最近测速时间", FT_DATE_TIME, DATE_PROPERTY),
+        ("节点数", FT_NUMBER, NUMBER_PROPERTY),
+    ],
+}
+
+#: Like node_provider's 采集状态, this table is owned by the pipeline only and
+#: is deliberately NOT part of ``TABLE_SPECS``: the two-table contract with the
+#: collector is unchanged.
 TABLE_SPECS: tuple[dict[str, Any], ...] = (NODES_TABLE, VALID_TABLE)
 
 

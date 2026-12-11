@@ -288,6 +288,20 @@ def ensure_tables(client: FeishuClient,
     return tables
 
 
+def ensure_table(client: FeishuClient, spec: dict,
+                 log: Callable[[str], None]) -> str:
+    """Idempotently create one supplementary table (outside the 2-table contract)."""
+    remote = {table.get("name"): table.get("table_id") for table in client.list_tables()}
+    table_id = remote.get(spec["name"])
+    if table_id:
+        log(f"table exists name={spec['name']}")
+    else:
+        table_id = client.create_table(spec["name"], spec["fields"])
+        log(f"table created name={spec['name']}")
+    ensure_fields(client, table_id, spec["fields"], log)
+    return table_id
+
+
 def _cell_text(value) -> str:
     if isinstance(value, list):
         return "".join(str(item.get("text", "")) if isinstance(item, dict) else str(item)
@@ -295,20 +309,63 @@ def _cell_text(value) -> str:
     return str(value).strip() if value is not None else ""
 
 
-def _sync_ms(fields: dict):
-    value = fields.get("同步时间")
+def _date_ms(value) -> Optional[int]:
+    """Epoch-millisecond value of a Bitable date cell, or None when unreadable."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         try:
-            value = int(value)
+            number = int(value)
         except (ValueError, OverflowError):
             return None
-        return value if value >= 10**12 else None
+        return number if number >= 10**12 else None
     if isinstance(value, str) and value.strip().isdigit():
-        value = int(value.strip())
-        return value if value >= 10**12 else None
+        number = int(value.strip())
+        return number if number >= 10**12 else None
     return None
+
+
+def _sync_ms(fields: dict):
+    return _date_ms(fields.get("同步时间"))
+
+
+def last_probe_ms(client, table_id: str) -> tuple[Optional[int], str]:
+    """Latest 「测速状态」 stamp recorded by ANY host, and the host that did it."""
+    best: Optional[int] = None
+    host = ""
+    for row in client.list_records(table_id):
+        fields = row.get("fields") or {}
+        if _cell_text(fields.get("通道")) != schema.PROBE_STATE_CHANNEL:
+            continue
+        stamp = _date_ms(fields.get("最近测速时间"))
+        if stamp is None:
+            continue
+        if best is None or stamp > best:
+            best, host = stamp, _cell_text(fields.get("读取机器"))
+    return best, host
+
+
+def record_probe(client, table_id: str, stamp: int, host: str, nodes: int,
+                 log: Callable[[str], None]) -> None:
+    """Claim the probe slot for this round (one shared row, upserted)."""
+    fields = {
+        "通道": schema.PROBE_STATE_CHANNEL,
+        "读取机器": host,
+        "最近测速时间": stamp,
+        "节点数": nodes,
+    }
+    existing = None
+    for row in client.list_records(table_id):
+        row_fields = row.get("fields") or {}
+        if (_cell_text(row_fields.get("通道")) == schema.PROBE_STATE_CHANNEL
+                and row.get("record_id")):
+            existing = row
+            break
+    if existing is not None:
+        client.update_record(table_id, existing["record_id"], fields)
+    else:
+        client.batch_create(table_id, [{"fields": fields}])
+    log(f"probe state recorded host={host} nodes={nodes}")
 
 
 def upsert_node_rows(client, table_id: str, records: List[dict],
@@ -322,6 +379,13 @@ def upsert_node_rows(client, table_id: str, records: List[dict],
         config = node_config_key(fields)
         if rid and config is not None:
             by_key.setdefault((_cell_text(fields.get("来源")), _cell_text(fields.get("节点名")), config), row)
+    # Fallback identity (name, config): an external writer that PUTs the row
+    # without 来源 leaves the single-select empty, and an exact-key lookup then
+    # matches nothing - the whole round writes 0 rows and 有效节点 stops
+    # growing (observed 2026-12-10/11: updated=0 missing=131 every hour).
+    by_name_key = {}
+    for key, row in by_key.items():
+        by_name_key.setdefault((key[1], key[2]), row)
     def _retry(action, what: str):
         """Run a write, retrying twice with backoff on transient Feishu
         errors (the API has slow windows where single PUTs time out)."""
@@ -348,6 +412,11 @@ def upsert_node_rows(client, table_id: str, records: List[dict],
             continue
         key = (_cell_text(fields.get("来源")), _cell_text(fields.get("节点名")), node_config_key(fields))
         matched = by_key.pop(key, None)
+        if matched is None:
+            matched = by_name_key.pop((key[1], key[2]), None)
+            if matched is not None:
+                matched_fields = matched.get("fields") or {}
+                by_key.pop((_cell_text(matched_fields.get("来源")), key[1], key[2]), None)
         if matched is None:
             missing += 1
             continue

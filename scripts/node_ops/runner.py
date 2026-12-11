@@ -160,6 +160,34 @@ def _locate_tables(client: FeishuClient) -> Dict[str, Dict[str, str]]:
 #: measuring side's last-valid-rate clock.
 DEFAULT_STALE_NODE_MINUTES = 7 * 24 * 60
 
+#: Cross-machine probe freshness window (minutes).  Probing writes the shared
+#: Feishu tables, so a round done by *any* host is valid for every host: inside
+#: this window the pipeline skips the probe instead of repeating it here.
+#: ``MPM_PROBE_FRESH_MINUTES`` overrides.
+DEFAULT_PROBE_FRESH_MINUTES = 30
+PROBE_FRESH_ENV = "MPM_PROBE_FRESH_MINUTES"
+
+
+def probe_fresh_minutes() -> int:
+    raw = os.environ.get(PROBE_FRESH_ENV, "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    return DEFAULT_PROBE_FRESH_MINUTES
+
+
+def _hostname() -> str:
+    import socket
+
+    try:
+        return socket.gethostname()
+    except OSError:
+        return "unknown"
+
 
 def stale_node_window_minutes() -> int:
     raw = os.environ.get("FEISHU_STALE_NODE_MINUTES", "").strip()
@@ -193,6 +221,24 @@ def run(settings: Settings, log: Logger,
 
     node_rows = client.list_records(nodes_table["table_id"])
     previous_valid_rows = client.list_records(valid_table["table_id"])
+
+    # Cross-machine freshness: the measurement columns and 「有效节点」 live in
+    # Feishu, so a round any host just ran is equally valid here.  Inside the
+    # window this host skips its own expensive probe entirely.
+    probe_table_id = None
+    if not settings.dry_run:
+        try:
+            probe_table_id = feishu.ensure_table(client, schema.PROBE_STATE, log.info)
+        except feishu.FeishuError as exc:
+            log.warn(f"probe state table unavailable class={exc.kind}")
+    stamp_now = int((now if now is not None else time.time()) * 1000)
+    if probe_table_id:
+        last_ms, last_host = feishu.last_probe_ms(client, probe_table_id)
+        window_minutes = probe_fresh_minutes()
+        if last_ms is not None and stamp_now - last_ms < window_minutes * 60_000:
+            log.info(f"probe skipped reason=fresh window_minutes={window_minutes} "
+                     f"host={last_host or 'unknown'}")
+            return summary
 
     entries, skipped = entries_from_rows(node_rows, log)
     summary.collected = len(entries)
@@ -231,6 +277,15 @@ def run(settings: Settings, log: Logger,
         entries, result, stamp, stamp, previous_rows=node_rows,
     )
     valid_records = records.build_valid_records(evaluations, stamp, stamp)
+
+    if probe_table_id:
+        # Claim the slot only after the probe completed: a crashed round must
+        # not block the other hosts for the whole window.
+        try:
+            feishu.record_probe(client, probe_table_id, stamp,
+                                _hostname(), summary.probed, log.info)
+        except feishu.FeishuError as exc:
+            log.warn(f"probe state write skipped class={exc.kind}")
 
     if settings.dry_run:
         log.info(

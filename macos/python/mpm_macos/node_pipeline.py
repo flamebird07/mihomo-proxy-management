@@ -322,10 +322,10 @@ def build_step_argv(layout: Layout, *, binary: str) -> list[list[str]]:
          "--sources-env", secret,
          "--env-file", secret,
          "--fetch-proxy", "http://127.0.0.1:7890",
-         # Mirrors upstream run-node-pipeline: the source4 app channel is
-         # attempted and degrades to a logged per-channel failure on hosts
-         # without it (macOS: no DPAPI/ShuttleClient -> profile_missing).
-         "--from-app", "source4",
+         # macOS collects subscriptions only: the app-export channels
+         # (source1/source3/source4) need a local client profile this host does
+         # not have.  Collection itself is daily, not hourly - the 采集状态
+         # table already skips any source attempted in the last 24 hours.
          "--lock-file", os.path.join(state, "node_provider.lock")],
         [sys.executable, "-m", NODE_OPS_PACKAGE,
          "--env-file", secret,
@@ -1277,6 +1277,15 @@ def main(
         return code
 
     clear_stale_ops_lock(layout)
+    # Priority groups first: GPT / Grok Bot are re-verified against the pool
+    # that is already loaded, so a dead member is rescued in seconds instead
+    # of waiting out the collect+probe round (tens of minutes).  Failures here
+    # never block maintenance.
+    for heal, label in ((heal_gpt, "GPT"), (heal_grokbot, "GROKBOT")):
+        try:
+            heal(layout, say=lambda message: print("node-pipeline: " + HOST.text(message)))
+        except Exception:  # noqa: BLE001 - maintenance continues regardless
+            print(f"node-pipeline: early {label} verify failed (retried by the snapshot job)")
     steps_code = run_steps(layout)
     apply_presence(layout, context_factory=lambda: ctx)
     maybe_refresh_provider(layout)

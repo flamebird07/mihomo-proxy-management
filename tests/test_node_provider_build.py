@@ -230,5 +230,53 @@ class WriterTests(unittest.TestCase):
             self.assertEqual(os.listdir(root), [])
 
 
+class PrioritySupplyTests(unittest.TestCase):
+    """GPT / Grok Bot must never lose their pool to a bad probe round."""
+
+    def _provider(self, root, names):
+        path = os.path.join(root, "node-valid.yaml")
+        writer.atomic_write(path, [cfg(name=n, server="9.9.9.%d" % (i + 1))
+                                   for i, n in enumerate(names)])
+        return path
+
+    def test_regions_counted_on_selected_proxies(self):
+        rows = [row(cfg(name="美国-01"), region="美国"),
+                row(cfg(name="日本-01", server="2.2.2.2"), region="日本")]
+        result = builder.build_proxies(rows, now_ms=NOW_MS)
+        self.assertEqual(result.regions, {"美国": 1, "日本": 1})
+
+    def test_publish_blocked_when_us_supply_disappears(self):
+        from node_provider import runner
+        from node_provider.logutil import Logger
+
+        with tempfile.TemporaryDirectory() as root:
+            path = self._provider(root, ["美国-01", "美国-02"])
+            result = builder.BuildResult(proxies=[cfg(name="日本-01")],
+                                        regions={"日本": 1})
+            log = Logger()
+            self.assertTrue(runner.priority_starved(path, result, log))
+            self.assertTrue(any("publish blocked" in line for line in log.lines))
+
+    def test_publish_allowed_when_us_supply_remains(self):
+        from node_provider import runner
+        from node_provider.logutil import Logger
+
+        with tempfile.TemporaryDirectory() as root:
+            path = self._provider(root, ["美国-01"])
+            result = builder.BuildResult(proxies=[cfg(name="美国-09")],
+                                        regions={"美国": 1})
+            self.assertFalse(runner.priority_starved(path, result, Logger()))
+
+    def test_publish_allowed_with_no_previous_us_pool(self):
+        from node_provider import runner
+        from node_provider.logutil import Logger
+
+        with tempfile.TemporaryDirectory() as root:
+            path = self._provider(root, ["日本-01"])
+            result = builder.BuildResult(proxies=[cfg(name="日本-02")],
+                                        regions={"日本": 1})
+            self.assertFalse(runner.priority_starved(path, result, Logger()))
+
+
 if __name__ == "__main__":
     unittest.main()

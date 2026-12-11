@@ -13,6 +13,7 @@ mihomo controller is contacted.
 from __future__ import annotations
 
 import os
+import re
 import socket
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -50,6 +51,15 @@ DEFAULT_STALE_NODE_MINUTES = 7 * 24 * 60
 #: fallback group prefers the primary source and only reaches backups when the
 #: primary has no healthy node.  Order also decides semantic duplicate keeper.
 DEFAULT_SOURCE_ORDER = ("西瓜2", "西瓜加速", "飞兔", "CoffeeCloud")
+
+#: The region the top-priority groups cannot do without: US-FAST (GPT,
+#: chatgpt.com, Gemini/Google rules) filters on 美国, and GROKBOT* lists US
+#: first.  A pool that loses every US node silently empties those groups, so
+#: publishing such a pool over a working one is blocked (see
+#: :func:`priority_starved`).
+PRIORITY_REGION = "美国"
+PRIORITY_NAME_FILTER = re.compile(
+    r"美国|美國|\bUS\b|USA|United States|🇺🇸", re.IGNORECASE)
 
 
 def stale_node_window_minutes() -> int:
@@ -106,6 +116,48 @@ def read_rows(client, settings: Settings, logger: Logger):
         return None
 
 
+def _previous_priority_count(path: str) -> int:
+    """US members in the provider file currently on disk (0 when unreadable).
+
+    Same name filter the ``US-FAST`` group applies, so this answers "would the
+    priority group still have members after this publish".
+    """
+    import yaml
+
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            document = yaml.safe_load(handle) or {}
+    except (OSError, yaml.YAMLError):
+        return 0
+    proxies = document.get("proxies") if isinstance(document, dict) else None
+    if not isinstance(proxies, list):
+        return 0
+    return sum(1 for item in proxies
+               if isinstance(item, dict)
+               and PRIORITY_NAME_FILTER.search(str(item.get("name") or "")))
+
+
+def priority_starved(path: str, result: "builder.BuildResult",
+                     logger: Logger) -> bool:
+    """Whether this publish would strip the top-priority groups of their pool.
+
+    GPT/Grok Bot are the highest-priority consumers of this file.  A probe
+    round that momentarily reports almost nothing (2026-12-11: 23 -> 5 -> 4
+    nodes, no US left, chatgpt.com dead all afternoon) must not overwrite a
+    pool that still serves them: keep the previous output and let the next
+    round retry.  A rebuild that keeps at least one US node always publishes.
+    """
+    previous = _previous_priority_count(path)
+    if previous == 0:
+        return False
+    if result.regions.get(PRIORITY_REGION, 0):
+        return False
+    logger.warn(f"publish blocked: no {PRIORITY_REGION} nodes "
+                f"previous={previous} selected={result.selected} "
+                "previous output kept")
+    return True
+
+
 def run(settings: Settings, client, logger: Logger, now_ms: Optional[int] = None) -> int:
     rows = read_rows(client, settings, logger)
     if rows is None:
@@ -135,6 +187,9 @@ def run(settings: Settings, client, logger: Logger, now_ms: Optional[int] = None
     if result.selected < settings.min_nodes:
         logger.warn(f"publish blocked: selected={result.selected} "
                     f"min_nodes={settings.min_nodes} previous output kept")
+        return EXIT_THRESHOLD
+
+    if priority_starved(settings.output, result, logger):
         return EXIT_THRESHOLD
 
     try:
