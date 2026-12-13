@@ -246,6 +246,53 @@ def _kernel_gate(layout: Layout) -> None:
         )
 
 
+def _write_marker(layout: Layout, provider_hash: str) -> None:
+    marker = os.path.join(layout.node_state_dir, "provider.sha256")
+    os.makedirs(layout.node_state_dir, mode=0o700, exist_ok=True)
+    with open(marker, "w", encoding="utf-8") as handle:
+        handle.write(provider_hash + "\n")
+
+
+def _last_good_file(layout: Layout) -> str:
+    return layout.valid_provider_file + ".last-good"
+
+
+def _remember_good_provider(layout: Layout) -> None:
+    """Keep the pool the kernel just accepted for the next rollback."""
+    import shutil
+
+    try:
+        shutil.copyfile(layout.valid_provider_file, _last_good_file(layout))
+    except OSError:
+        pass
+
+
+def _rollback_provider(layout: Layout, reload_provider, secret_present: bool,
+                       say: Callable[[str], None]) -> bool:
+    """Restore the last accepted pool and reload it.  ``True`` when reloaded."""
+    good = _last_good_file(layout)
+    if not os.path.isfile(good):
+        return False
+    import shutil
+
+    try:
+        shutil.copyfile(good, layout.valid_provider_file)
+    except OSError:
+        return False
+    restored = _provider_hash(layout)
+    if restored is None:
+        return False
+    status = reload_provider(secret_present)
+    if status not in (200, 204):
+        say("node-pipeline: provider rejected and the last accepted pool "
+            "could not be reloaded")
+        return False
+    _write_marker(layout, restored)
+    say("node-pipeline: provider rejected by the kernel (invalid node in the "
+        "built pool); restored the last accepted pool")
+    return True
+
+
 def maybe_refresh_provider(layout: Layout, *,
                            say: Callable[[str], None] = print,
                            reload_provider: Callable[[str], int | None] | None = None,
@@ -260,7 +307,6 @@ def maybe_refresh_provider(layout: Layout, *,
     """
     if not os.path.isfile(layout.valid_provider_file):
         return False
-    marker = os.path.join(layout.node_state_dir, "provider.sha256")
     current = _provider_hash(layout)
     if current is None:
         return False
@@ -301,12 +347,17 @@ def maybe_refresh_provider(layout: Layout, *,
     secret_present = bool((_read_secret_values(layout.secret_file) or {}).get("SECRET"))
     status = reload_provider(secret_present)
     if status not in (200, 204):
+        # The kernel rejected the freshly written file - one bad proxy (for
+        # example an invalid REALITY short-id) makes a file provider load zero
+        # proxies, which empties every group that uses it.  Fall back to the
+        # last pool the kernel accepted so GPT/GROKBOT never wait for a fix.
+        if _rollback_provider(layout, reload_provider, secret_present, say):
+            return True
         say("node-pipeline: node-valid provider reload unavailable "
             "(retried next tick): " + HOST.text(f"{status}"))
         return False
-    os.makedirs(layout.node_state_dir, mode=0o700, exist_ok=True)
-    with open(marker, "w", encoding="utf-8") as handle:
-        handle.write(current + "\n")
+    _write_marker(layout, current)
+    _remember_good_provider(layout)
     say("node-pipeline: node-valid provider reloaded "
         f"http={status} (pool refreshed without dropping connections)")
     return True

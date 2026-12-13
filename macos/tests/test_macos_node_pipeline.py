@@ -138,7 +138,8 @@ def test_build_step_argv_uses_installed_paths_and_carries_no_secret_values(tmp_p
     assert collect[collect.index("--sources-env") + 1] == layout.secret_file
     assert collect[collect.index("--env-file") + 1] == layout.secret_file
     assert collect[collect.index("--fetch-proxy") + 1] == "http://127.0.0.1:7890"
-    assert collect[collect.index("--from-app") + 1] == "source4"
+    # macOS collects subscriptions only (no local client profile to export).
+    assert "--from-app" not in collect
     assert "--supplement-yaml" not in collect
 
     # A scheduled tick must not publish either cache or staged files.
@@ -432,6 +433,39 @@ def test_provider_refresh_failure_is_retried_next_tick(tmp_path):
     assert any("retried" in line for line in lines)
     marker = os.path.join(layout.node_state_dir, "provider.sha256")
     assert not os.path.exists(marker), "hash persisted only after success"
+
+
+def test_provider_rejected_by_kernel_rolls_back_to_last_accepted_pool(tmp_path):
+    """One bad proxy (invalid REALITY short-id) makes a file provider load zero
+    proxies and empties every group using it; the previous accepted pool must
+    be restored instead of leaving GPT/GROKBOT on REJECT until the next fix."""
+    layout = _ready(tmp_path)
+    os.makedirs(layout.node_state_dir, exist_ok=True)
+    os.makedirs(layout.providers, exist_ok=True)
+    good = "proxies:\n  - name: good-us\n"
+    Path(layout.valid_provider_file).write_text(good, encoding="utf-8")
+    assert node_pipeline.maybe_refresh_provider(
+        layout, say=lambda _m: None, reload_provider=lambda _s: 204) is True
+
+    # next tick publishes a poisoned pool: the kernel answers 503
+    Path(layout.valid_provider_file).write_text(
+        "proxies:\n  - name: bad-tw\n", encoding="utf-8")
+    statuses: list[int | None] = []
+
+    def reload_provider(_secret: str):
+        statuses.append(204 if Path(layout.valid_provider_file).read_text(
+            encoding="utf-8") == good else 503)
+        return statuses[-1]
+
+    lines: list[str] = []
+    assert node_pipeline.maybe_refresh_provider(
+        layout, say=lines.append, reload_provider=reload_provider) is True
+    assert Path(layout.valid_provider_file).read_text(encoding="utf-8") == good
+    assert any("restored the last accepted pool" in line for line in lines)
+
+    # and the restored pool is what the next tick sees as loaded
+    assert node_pipeline.maybe_refresh_provider(
+        layout, say=lambda _m: None, reload_provider=reload_provider) is False
 
 
 def test_provider_reload_is_refused_when_the_running_kernel_is_below_floor(tmp_path):
