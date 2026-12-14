@@ -208,6 +208,16 @@ class WriterTests(unittest.TestCase):
         self.assertIn("proxies:", text)
         self.assertIn("美国-01", text)  # allow_unicode: not \uXXXX escaped
 
+    def test_strings_that_look_numeric_stay_strings(self):
+        """A bare 57506e11 is read back as a float, and the kernel then rejects
+        the whole provider with "invalid REALITY short ID"."""
+        proxy = cfg(name="tw", ptype="vless")
+        proxy["reality-opts"] = {"public-key": "pk", "short-id": "57506e11"}
+        text = writer.render_provider([proxy])
+        self.assertIn('short-id: "57506e11"', text)
+        loaded = yaml.safe_load(text)["proxies"][0]["reality-opts"]["short-id"]
+        self.assertEqual(loaded, "57506e11")
+
     def test_atomic_replace_and_no_temp_left(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "provider.yaml")
